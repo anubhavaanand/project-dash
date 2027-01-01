@@ -1,0 +1,667 @@
+namespace flac
+
+priv fn roundtrip(f: Format, pcm: [u8]) -> Vec<u8>
+    needs { std.test.Asserts } fails { Error }
+{
+    let raw = encode(f, pcm)?
+    let info = probe(raw)?
+    assert info.format == f
+    assert info.samples_per_channel == pcm.len() / f.frame_bytes()?
+    expect_audio(raw, f, pcm)?
+    raw
+}
+
+priv fn first_header(raw: [u8]) -> Header fails { Error } {
+    let info = parse_stream(raw)?
+    let b = Bits { pos: info.first * 8 }
+    read_header(mut b, raw, info)?
+}
+
+test "constant mono encoding is deterministic and silence has canonical bytes" {
+    let expected = std.text.from_hex(std.text.join([
+        "664c6143800000221000100000000c00000c0bb800f0000000084ae71336e44bf9bf79d2752e",
+        "234818a5fff86a080007320000005d4a",
+    ], ""))?
+    let stream = roundtrip(pcm_format(48000, 1, 16), [0; 16])?
+    assert stream == expected
+    let pcm: Vec<u8> = []
+    for _ in 0..12 { append_sample(mut pcm, -1234, 2) }
+    let f = pcm_format(44100, 1, 16)
+    let a = roundtrip(f, pcm)?
+    assert std.bytes.eq(a[..4], b"fLaC")
+    assert a == encode(f, pcm)?
+}
+
+test "inline and inherited sample rates select the correct header nibble" {
+    for (rate, code) in [(123000u32, 12u8), (44099, 13), (123450, 14), (768000, 0)] {
+        let pcm = [1u8, 2, 3, 4, 5, 6, 7, 8, 9]
+        let raw = roundtrip(pcm_format(rate, 1, 24), pcm)?
+        assert (raw[44] & 15) == code
+    }
+}
+
+test "one full mono block and a tail retain fixed blocking and frame bounds" {
+    let f = pcm_format(12345, 1, 16)
+    let pcm: Vec<u8> = []
+    for i in 0..4133 { append_sample(mut pcm, i.to_i64() - 1700, 2) }
+    let stream = roundtrip(f, pcm)?
+    let info = parse_stream(stream)?
+    assert info.format == f
+    assert info.min_block == 4096
+    assert info.max_block == 4096
+    assert info.total == 4133
+    assert info.min_frame > 0
+    assert info.max_frame >= info.min_frame
+    let h = first_header(stream)?
+    assert !h.variable
+    assert h.block == 4096
+    assert h.assignment == 0
+    assert h.number == 0
+}
+
+test "odd-address stereo unpacking preserves signed pairs" {
+    let grid = [-32768i64, 32767, -1, 0, 1, -257, 4660]
+    let l: [i32; 1] = [0]
+    let r: [i32; 1] = [0]
+    for x in grid {
+        for y in grid {
+            let raw: Vec<u8> = [77]
+            append_sample(mut raw, x, 2)
+            append_sample(mut raw, y, 2)
+            unpack_stereo_16(raw[1..], mut l, mut r)
+            assert l[0].to_i64() == x
+            assert r[0].to_i64() == y
+        }
+    }
+    let wide = [77u8, 255, 255, 127, 0, 0, 128]
+    unpack_stereo_24(wide[1..], mut l, mut r)
+    assert l[0] == 8388607
+    assert r[0] == -8388608
+}
+
+test "every 16-bit pattern survives stereo blocks and a final pair" {
+    let pcm: Vec<u8> = Vec.with_capacity(65537 * 4 + 1)
+    pcm.push(77)
+    for i in 0..65536 {
+        append_sample(mut pcm, i.to_i64(), 2)
+        append_sample(mut pcm, (i * 40503 + 7).to_i64(), 2)
+    }
+    pcm.push_bytes([0, 128, 255, 127])
+    assert first_header(roundtrip(pcm_format(48000, 2, 16), pcm[1..])?)?.block == 4096
+}
+
+test "odd-address stereo slices require complete frames at both widths" {
+    for width in [2u64, 3] {
+        let f = pcm_format(48000, 2, (width * 8).to_u8())
+        let stride = width * 2
+        let peak = 1i64 << (width * 8 - 1).to_i64()
+        for offset in [1u64, 3, 5, 7] {
+            let raw = Vec.filled(offset, 0xcdu8)
+            for x in [-peak, peak - 1, peak - 1, -peak] {
+                append_sample(mut raw, x, width)
+            }
+            for n in 0..(stride * 2 + 1) {
+                let pcm = raw[offset..offset + n]
+                if n == stride || n == stride * 2 {
+                    roundtrip(f, pcm)?
+                } else {
+                    assert (try encode(f, pcm)) is .Err(.InvalidInput)
+                }
+            }
+        }
+    }
+}
+
+test "bounded mono unpacking preserves guards and encoding rejects partial tails" {
+    for width in [2u64, 3] {
+        let f = pcm_format(44100, 1, (width * 8).to_u8())
+        let limit = 1i64 << (width * 8 - 1).to_i64()
+        let samples = [-limit, -257, 0, 4660, limit - 1]
+        let raw: Vec<u8> = [77, 77, 77]
+        for x in samples { append_sample(mut raw, x, width) }
+        let out: [i32; 7] = [42; 7]
+        unpack_mono(raw[3..], width, mut out[1..6])
+        for i in 0..5 { assert out[i + 1].to_i64() == samples[i] }
+        assert out[0] == 42
+        assert out[6] == 42
+
+        let pcm: Vec<u8> = [77]
+        for i in 0..4097 {
+            let x = if i % 2 == 0 { -limit } else { limit - 1 }
+            append_sample(mut pcm, x, width)
+        }
+        roundtrip(f, pcm[1..])?
+        assert (try encode(f, [])) is .Err(.InvalidInput)
+        assert (try encode(f, [7])) is .Err(.InvalidInput)
+        for cut in 1..width {
+            assert (try encode(f, pcm[1..pcm.len() - cut])) is .Err(.InvalidInput)
+        }
+    }
+}
+
+test "correlated 24-bit pairs decorrelate and preserve extrema around block seams" {
+    let short: Vec<u8> = []
+    for x in [8388607i64, -8388608, 0, 1, -1, 1200000, -1400000, 50000, -77, 4] {
+        append_sample(mut short, x, 3)
+        append_sample(mut short, if x < 0 { x + 1 } else { x - 1 }, 3)
+    }
+    let raw = roundtrip(pcm_format(96000, 2, 24), short)?
+    let h = first_header(raw)?
+    assert !h.variable
+    assert h.block == 10
+    assert h.assignment >= 8
+    assert h.assignment <= 10
+    for (rate, n) in [(44100u32, 4101u64), (48000, 4103)] {
+        let pcm: Vec<u8> = []
+        for i in 0..n {
+            let x = if n == 4101 { i.to_i64() * 80 - 90000 }
+                else { ((i % 64).to_i64() - 32) * 7001 }
+            let y = x + (if i % 2 == 0 { 1i64 } else { -1i64 })
+            if n == 4103 {
+                if i == 0 || i == n - 1 {
+                    x = 8388607
+                    y = -8388608
+                } else if i == 1 || i == n - 2 {
+                    x = -8388608
+                    y = 8388607
+                }
+            }
+            append_sample(mut pcm, x, 3)
+            append_sample(mut pcm, y, 3)
+        }
+        roundtrip(pcm_format(rate, 2, 24), pcm)?
+    }
+}
+
+test "a shared impulse compresses tightly and eight-bit side differences survive" {
+    let pcm = Vec.filled(4095 * 4, 0u8)
+    pcm.push_bytes([0, 128, 0, 128])
+    let stream = roundtrip(pcm_format(44100, 2, 16), pcm)?
+    assert stream.len() < 640
+    assert stream[45] >> 4 == 10
+    let mono: Vec<u8> = []
+    for _ in 0..100 { mono.push_bytes([128, 0]) }
+    let wasted = roundtrip(pcm_format(16000, 1, 8), mono)?
+    assert (wasted[49] & 1) == 1
+    assert wasted[50] >> 1 == 1
+    let stereo: Vec<u8> = []
+    for i in 0..256 {
+        let l = i.to_i64() - 128
+        let r = if l == -128 { 127i64 } else if l == 127 { 126i64 } else { l + 1 }
+        stereo.push_bytes([l.to_u8(), r.to_u8()])
+    }
+    let f = pcm_format(44100, 2, 8)
+    assert first_header(roundtrip(f, stereo)?)?.assignment == 10
+    stereo.clear()
+    for _ in 0..64 { stereo.push_bytes([100, 0, 156, 0]) }
+    assert first_header(roundtrip(f, stereo)?)?.assignment == 1
+}
+
+priv fn check_assignment(bits: u8, left: [i64], right: [i64], expected: u8)
+    needs { std.test.Asserts } fails { Error }
+{
+    let pcm: Vec<u8> = []
+    let width = (bits.to_u64() + 7) / 8
+    for i in 0..left.len() {
+        append_sample(mut pcm, left[i], width)
+        append_sample(mut pcm, right[i], width)
+    }
+    if bits == 32 {
+        let a = Vec.filled(left.len(), 0i64)
+        let b = Vec.filled(left.len(), 0i64)
+        assert stereo_32(pcm, width, mut a, mut b) == expected
+    }
+    let raw = roundtrip(pcm_format(48000, 2, bits), pcm)?
+    assert raw[45] >> 4 == expected
+}
+
+test "asymmetric 12 and 24 bit pairs keep the quieter channel" {
+    let a: [i64; 256] = [0; 256]
+    let b: [i64; 256] = [0; 256]
+    for i in 0..256 {
+        let sign = if i % 2 == 0 { 1i64 } else { -1i64 }
+        a[i] = sign * 1000001
+        b[i] = sign * 4000003
+    }
+    a[0] = -8388608
+    b[0] = 8388607
+    check_assignment(24, a, b, 8)?
+    check_assignment(24, b, a, 9)?
+    for i in 0..64 {
+        let sign = if i % 2 == 0 { 1i64 } else { -1i64 }
+        a[i] = sign * 41
+        b[i] = sign * 123 + (i % 3).to_i64()
+    }
+    check_assignment(12, a[..64], b[..64], 8)?
+    check_assignment(12, b[..64], a[..64], 9)?
+    for i in 0..64 {
+        a[i] = if i % 2 == 0 { 901 } else { -899 }
+        b[i] = a[i] - 2
+    }
+    check_assignment(12, a[..64], b[..64], 10)?
+}
+
+priv fn triangle(i: u64, period: u64) -> i64 {
+    let x = (i % period).to_i64() - (period / 2).to_i64()
+    x.unsigned_abs().to_i64() - (period / 4).to_i64()
+}
+
+priv fn check_close_pair(n: u64, expected: u8, pair: u64 -> (i64, i64))
+    needs { std.test.Asserts } fails { Error }
+{
+    let left = Vec.filled(n, 0i64)
+    let right = Vec.filled(n, 0i64)
+    for i in 0..n {
+        let (l, r) = pair(i)
+        left[i] = l
+        right[i] = r
+    }
+    check_assignment(16, left, right, expected)?
+    check_assignment(16, right, left, expected)?
+}
+
+test "the 128-sample recheck includes the exact first-difference margin" {
+    assert LPC_MIN_SAMPLES == 128
+    for (n, expected) in [(127u64, 1u8), (128, 10)] {
+        // At 128 samples, 4 * (8 * 10) == 5 * (8 * 8).
+        check_close_pair(n, expected, { i =>
+            let high = 7 * triangle(i + 1, 12)
+            let low = 4 * triangle(i + 1, 96)
+            (high + low + 1, high - low)
+        })?
+    }
+}
+
+test "fourth-order errors can veto a second-order mid-side win" {
+    // One impulse changes fourth-order errors enough to lose the margin.
+    check_close_pair(128, 1, { i =>
+        let high = 4 * triangle(i + 1, 12)
+        let low = 7 * triangle(i + 1, 64)
+        let pulse = if i == 64 { 40i64 } else { 0i64 }
+        (high + low - 1, high - low - pulse)
+    })?
+    // Exact fourth-order tie: 5 * (14 * 18) == 4 * (21 * 15).
+    check_close_pair(128, 1, { i =>
+        let high = 61 * triangle(i + 63, 64)
+        let low = 36 * triangle(i + 127, 128)
+        let pulse = if i == 64 { 84i64 } else { 0i64 }
+        (high + low + 1 + pulse, high - low)
+    })?
+    // Rounding after prediction gives 155 and 246, reversing the order-four
+    // decision: 5 * (3 * 4) == 4 * (5 * 3), but 5 * (2 * 4) falls short.
+    let left: [i32; 128] = [0; 128]
+    let right: [i32; 128] = [0; 128]
+    for i in 0..128 {
+        let high = 2 * triangle(i + 7, 8).to_i32()
+        let low = 4 * triangle(i + 7, 64).to_i32()
+        left[i] = high + low + (i / 2 % 2).to_i32()
+        right[i] = high - low
+    }
+    // At the 62 even positions the rounded mid has |D^2| alternating 0, 4 and |D^4| = 4.
+    assert stereo_errors(left, right, 2).mid == 124
+    assert stereo_errors(left, right, 4).mid == 248
+    check_close_pair(128, 1, { i => (left[i].to_i64(), right[i].to_i64()) })?
+    check_close_pair(4096, 10, { i =>
+        let high = 15 * triangle(i + 1, 8)
+        let low = 24 * triangle(i + 1, 64)
+        (high + low - 1, high - low)
+    })?
+}
+
+test "second-order gains must exceed one fifth per channel and in product" {
+    // Only one channel hits equality. Swapping checks each half of the gate.
+    check_close_pair(128, 1, { i =>
+        let high = 12 * triangle(i + 7, 8) + 1 + 2 * i.to_i64()
+        let low = 18 * triangle(i + 61, 64)
+        (high + low - 1, high - low)
+    })?
+    // (L, R, mid, side) amplitudes: (3, 2, 2, 5), (2, 1, 1, 1), (3, 2, 2, 1).
+    // Only the first-order margin rejects mid-side: 4 * 10 > 5 * 6.
+    check_close_pair(128, 1, { i =>
+        let high = 2 * triangle(i + 1, 12)
+        let low = 2 * triangle(i + 1, 96)
+        (high + low + 1, high - low)
+    })?
+    // Both channels improve, but 5 * (6 * 4) == 4 * (6 * 5).
+    check_close_pair(128, 1, { i =>
+        let pulse = if i == 2 { 22i64 } else { 0i64 }
+        let high = 9 * triangle(i + 13, 16) - pulse
+        let low = 16 * triangle(i + 93, 96)
+        (high + low + 1, high - low)
+    })?
+}
+
+test "a loud full block leaves the following mid-side tail independent of scratch" {
+    let pcm: Vec<u8> = []
+    for i in 0..4096 {
+        append_sample(mut pcm, if i % 2 == 0 { 4000000 } else { -3900000 }, 3)
+        append_sample(mut pcm, if i % 2 == 0 { -3900000 } else { 3800000 }, 3)
+    }
+    for i in 0..128 {
+        let high = 2 * triangle(i + 1, 64) + 1
+        let low = 6 * triangle(i + 1, 8) + 2 * (i / 32).to_i64() + 1
+        append_sample(mut pcm, (high + low) * 256, 3)
+        append_sample(mut pcm, (high - low) * 256, 3)
+    }
+    let f = pcm_format(48000, 2, 24)
+    let raw = roundtrip(f, pcm)?
+    let tail = roundtrip(f, pcm[4096 * 6..])?
+    assert first_header(tail)?.assignment == 10
+    let e = Encoder.new(f)?
+    let first = e.encode_frame(pcm[..4096 * 6])?
+    let b = Bits { pos: (42 + first.len()) * 8 }
+    let h = read_header(mut b, raw, parse_stream(raw)?)?
+    assert h.number == 1
+    assert h.block == 128
+    assert h.assignment == 10
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_encode(mut e: Encoder, pcm: [u8], mut packet: Vec<u8>) -> FrameInfo fails { Error } {
+    e.encode_frame_into(pcm, mut packet)?
+}
+
+priv fn compare_stream(f: Format, n: u64, code: u8)
+    needs { std.test.Asserts } fails { Error }
+{
+    let rng = std.rand.seeded(n + f.channels.to_u64())
+    let limit = 1i64 << (f.bits_per_sample.to_i64() - 1)
+    let width = (f.bits_per_sample.to_u64() + 7) / 8
+    let stride = f.frame_bytes()?
+    let pcm: Vec<u8> = Vec.with_capacity(n * stride)
+    for i in 0..n {
+        let ramp = if f.bits_per_sample == 32 { ((i % 512).to_i64() - 256) * 1000000 }
+            else { (i.to_i64() - 2056) * limit / 4096 }
+        for ch in 0..f.channels.to_u64() {
+            let noise = rng.below((limit * 2).to_u64()).to_i64() - limit
+            let sample = if n == 4112 { noise } else if ch == 0 { ramp }
+                else if f.bits_per_sample != 32 || ch != 1 {
+                    if i == 0 { -limit } else if i == 1 { limit - 1 } else { noise }
+                } else { ramp + (if i % 3 == 0 { 19i64 } else { -11i64 }) }
+            append_sample(mut pcm, sample, width)
+        }
+    }
+    let stream = roundtrip(f, pcm)?
+    assert ((stream[45] >> 1) & 7) == code
+    if f.bits_per_sample == 32 {
+        if f.channels <= 2 { assert stream.len() < pcm.len() }
+        if f.channels == 2 {
+            let b = Bits { pos: 42 * 8 }
+            assert read_header(mut b, stream, parse_stream(stream)?)?.assignment == 8
+            let left: [i64; 4096] = [0; 4096]
+            read_subframe(mut b, stream, 32, mut left)?
+            assert read_bits(mut b, stream, 7)? >= 32
+        }
+    }
+    let e = Encoder.new(f)?
+    assert e.info() == Info { format: f, samples_per_channel: 0 }
+    assert e.block_size() == 4096
+    let bound = e.max_encoded_frame_bytes()
+    let first: Vec<u8> = Vec.with_capacity(bound)
+    let start = warm_encode(mut e, pcm[..4096 * stride], mut first)?
+    assert e.info().samples_per_channel == 4096
+    assert start.samples_per_channel == 4096
+    assert start.position == .Frame(0)
+    assert first.len() <= bound
+    let tail_pcm = pcm[4096 * stride..]
+    let last = if n == 4112 {
+        let packet: Vec<u8> = Vec.with_capacity(bound)
+        let tail = warm_encode(mut e, tail_pcm, mut packet)?
+        assert tail.samples_per_channel == 16
+        assert tail.position == .Frame(1)
+        packet
+    } else {
+        e.encode_frame(tail_pcm)?
+    }
+    assert e.info().samples_per_channel == n
+    assert last.len() <= bound
+    let stitched: Vec<u8> = []
+    stitched.push_bytes(e.stream_header())
+    stitched.push_bytes(first)
+    stitched.push_bytes(last)
+    assert stitched == stream
+    let d = Decoder.from_streaminfo(e.streaminfo())?
+    let decoded = d.decode_frame(last)?
+    assert decoded.info.samples_per_channel == n - 4096
+    assert decoded.info.position == .Frame(1)
+    assert std.bytes.eq(decoded.pcm_le, tail_pcm)
+}
+
+test "streaming packets match one-shot streams across channel counts and depths" {
+    // RFC 9639 section 9.1.4: frame depth codes in one-shot and streaming output.
+    for (depth, code) in [(8u8, 1u8), (16, 4), (24, 6)] {
+        for ch in 1..9 { compare_stream(pcm_format(48000, ch.to_u8(), depth), 4113, code)? }
+    }
+    for ch in [1u8, 2, 3, 6, 8] { compare_stream(pcm_format(48000, ch, 32), 4113, 7)? }
+    for (bits, ch, code) in [(4u8, 2u8, 0u8), (12, 2, 2), (20, 8, 5), (31, 2, 0)] {
+        compare_stream(pcm_format(48000, ch, bits), 4112, code)?
+    }
+}
+
+test "empty and finalized encoder headers configure standalone decoders" {
+    let f = pcm_format(48000, 1, 16)
+    let e = Encoder.new(f)?
+    let body = e.streaminfo()
+    for byte in body[4..10] { assert byte == 0 }
+    assert (body[13] & 15) == 0
+    for byte in body[14..34] { assert byte == 0 }
+    let initial = Decoder.from_stream_header(e.stream_header())?
+    let iso = Decoder.from_dfla(e.dfla())?
+    assert initial.info().samples_per_channel == 0
+    assert iso.info().samples_per_channel == 0
+    let block = [0x5au8; 8192]
+    let first = e.encode_frame(block)?
+    assert std.bytes.eq(initial.decode_frame(first)?.pcm_le, block)
+    let pcm = [1u8, 2, 3, 4, 5, 6]
+    let packet = e.encode_frame(pcm)?
+    assert std.bytes.eq(initial.decode_frame(packet)?.pcm_le, pcm)
+    assert std.bytes.eq(iso.decode_frame(packet)?.pcm_le, pcm)
+    let final_native = Decoder.from_stream_header(e.stream_header())?
+    let final_iso = Decoder.from_dfla(e.dfla())?
+    assert final_native.info().samples_per_channel == 4099
+    assert final_iso.info().samples_per_channel == 4099
+    assert std.bytes.eq(final_native.decode_frame(packet)?.pcm_le, pcm)
+    assert std.bytes.eq(final_iso.decode_frame(packet)?.pcm_le, pcm)
+    assert std.bytes.eq(final_iso.decode_frame(first)?.pcm_le, block)
+}
+
+priv fn reject_pcm(mut e: Encoder, pcm: [u8]) needs { std.test.Asserts } {
+    let body = e.streaminfo()
+    let before = e.info()
+    let index = e.block_index
+    let done = e.finished
+    let min = e.min_frame
+    let max = e.max_frame
+    let digest = md5_digest(e.md5)
+    let packet: Vec<u8> = [170, 187]
+    assert (try e.encode_frame_into(pcm, mut packet)) is .Err(.InvalidInput)
+    assert packet.len() == 0
+    assert e.info() == before
+    assert e.streaminfo() == body
+    assert e.block_index == index
+    assert e.finished == done
+    assert e.min_frame == min
+    assert e.max_frame == max
+    assert md5_digest(e.md5) == digest
+}
+
+test "invalid frame boundaries preserve encoder state through the 36-bit ceiling" {
+    assert BLOCK_SAMPLES == 4096
+    let e = Encoder.new(pcm_format(48000, 2, 16))?
+    reject_pcm(mut e, [])
+    reject_pcm(mut e, [1, 2, 3])
+    reject_pcm(mut e, [0; 16388])
+    assert e.info().samples_per_channel == 0
+    let packet = e.encode_frame([1, 2, 3, 4])?
+    assert packet.len() > 0
+    reject_pcm(mut e, [0; 4])
+    assert e.info().samples_per_channel == 1
+    let mono = Encoder.new(pcm_format(48000, 1, 8))?
+    mono.total = (1u64 << 36) - 4096
+    mono.block_index = 16777215
+    reject_pcm(mut mono, [0; 4096])
+    let out: Vec<u8> = []
+    let last = mono.encode_frame_into([0; 4095], mut out)?
+    assert last.position == .Frame(16777215)
+    assert last.samples_per_channel == 4095
+    assert mono.total == (1u64 << 36) - 1
+    assert mono.finished
+}
+
+test "reserved packets hold full noisy stereo and eight-channel frames without growth" {
+    for f in [pcm_format(96000, 2, 24), pcm_format(48000, 2, 32), pcm_format(48000, 8, 32)] {
+        let raw = std.rand.stream_bytes(738, 4096 * f.frame_bytes()?)
+        let e = Encoder.new(f)?
+        let packet: Vec<u8> = Vec.with_capacity(e.max_encoded_frame_bytes())
+        let h = warm_encode(mut e, raw, mut packet)?
+        assert h.position == .Frame(0)
+        assert h.samples_per_channel == 4096
+        assert packet.len() <= e.max_encoded_frame_bytes()
+    }
+}
+
+test "stereo encoders reserve only their active sample width" {
+    let narrow = Encoder.new(pcm_format(48000, 2, 16))?
+    assert narrow.left.len() == 4096
+    assert narrow.right.len() == 4096
+    assert narrow.left32.len() == 0
+    assert narrow.right32.len() == 0
+    let wide = Encoder.new(pcm_format(48000, 2, 32))?
+    assert wide.left.len() == 0
+    assert wide.right.len() == 0
+    assert wide.left32.len() == 4096
+    assert wide.right32.len() == 4096
+}
+
+test "wide fixed and linear filters exclude residual magnitudes of 2^31" {
+    // RFC 9639 section 9.2.7: residuals exclude both endpoints of magnitude 2^31.
+    let folded: [u32; 2] = [0; 2]
+    let sums: [u64; 1] = [0]
+    for order in [0u64, 1] {
+        assert !eval_fixed_i64(order, [0, -2147483648], 0, 1, mut folded, mut sums)
+        assert eval_fixed_i64(order, [0, -2147483647], 0, 1, mut folded, mut sums)
+        assert folded[1] == 4294967293
+    }
+    assert !eval_fixed_i64(1, [-1, 2147483647], 0, 1, mut folded, mut sums)
+    assert eval_fixed_i64(0, [0, 2147483647], 0, 1, mut folded, mut sums)
+    assert folded[1] == 4294967294
+    let filter = Filter { order: 1, shift: 0, coeffs: [0; 12] }
+    filter.coeffs[0] = 1
+    assert !eval_lpc_i64(filter, [0, -2147483648], 0, 1, mut folded, mut sums)
+    assert !eval_lpc_i64(filter, [-1, 2147483647], 0, 1, mut folded, mut sums)
+    folded[1] = 0
+    assert eval_lpc_i64(filter, [0, 2147483647], 0, 1, mut folded, mut sums)
+    assert folded[1] == 4294967294
+    filter.shift = 1
+    filter.coeffs[0] = 3
+    folded[1] = 77
+    assert eval_lpc_i64(filter, [-12, -20], 2, 1, mut folded, mut sums)
+    assert folded[1] == 0
+    assert sums[0] == 0
+}
+
+test "32-bit mono handles minimum samples, short ramps and 31 wasted bits" {
+    let f = pcm_format(48000, 1, 32)
+    let lo = -2147483648i64
+    let pcm: Vec<u8> = []
+    for x in [0i64, lo, 2147483647, lo, 0, lo] { append_sample(mut pcm, x, 4) }
+    roundtrip(f, pcm)?
+    roundtrip(f, pcm[4..8])?
+    for n in 2..5 { roundtrip(f, pcm[..n * 4])? }
+    assert (try encode(f, [0, 0, 0])) is .Err(.InvalidInput)
+    pcm.clear()
+    for i in 0..15 { append_sample(mut pcm, (i.to_i64() - 7) * 1000000, 4) }
+    roundtrip(f, pcm)?
+    pcm.clear()
+    for _ in 0..16 {
+        append_sample(mut pcm, lo, 4)
+        append_sample(mut pcm, 0, 4)
+    }
+    let compressed = roundtrip(f, pcm)?
+    assert compressed.len() < pcm.len()
+    pcm.clear()
+    for i in 0..512 { append_sample(mut pcm, WAVE_8[i % 8].to_i64() * 64, 4) }
+    assert roundtrip(f, pcm[..256 * 4])?[49] == 79
+    assert roundtrip(f, pcm)?[50] == 87
+    pcm.clear()
+    for i in 0..256 { append_sample(mut pcm, WAVE_12[i % 12].to_i64() * 64, 4) }
+    assert roundtrip(f, pcm)?[49] == 87
+}
+
+test "32-bit stereo chooses independent, both side layouts and mid-side" {
+    let wild: [i64; 64] = [0; 64]
+    let opposite: [i64; 64] = [0; 64]
+    let offset: [i64; 64] = [0; 64]
+    for i in 0..64 {
+        wild[i] = if i % 2 == 0 { 2147483647 } else { -2147483648 }
+        opposite[i] = -1 - wild[i]
+        offset[i] = 1 + (i % 2).to_i64() * 1024
+    }
+    check_assignment(32, [0; 64], wild, 1)?
+    check_assignment(32, [1; 64], offset, 8)?
+    check_assignment(32, offset, [1; 64], 9)?
+    check_assignment(32, wild, opposite, 10)?
+}
+
+test "out-of-depth PCM leaves streaming state intact before and after a full block" {
+    // RFC 9639 section 9.1.4: inherit depths with no explicit frame code.
+    for (bits, code) in [(4u8, 0u8), (12, 2), (15, 0), (20, 5), (31, 0)] {
+        let f = pcm_format(48000, 1, bits)
+        let width = f.frame_bytes()?
+        let limit = 1i64 << (bits.to_i64() - 1)
+        let pcm: Vec<u8> = []
+        for x in [-limit, limit - 1, -1, 0] { append_sample(mut pcm, x, width) }
+        for i in 0..28 { append_sample(mut pcm, -limit / 2 + (i % 4).to_i64(), width) }
+        let raw = roundtrip(f, pcm)?
+        assert ((raw[45] >> 1) & 7) == code
+        let e = Encoder.new(f)?
+        for x in [-limit - 1, limit] {
+            let bad: Vec<u8> = []
+            append_sample(mut bad, x, width)
+            assert (try encode(f, bad)) is .Err(.InvalidInput)
+            reject_pcm(mut e, bad)
+        }
+        assert e.encode_frame(pcm)?.len() > 0
+        assert e.info().samples_per_channel == 32
+    }
+    let e = Encoder.new(pcm_format(48000, 1, 12))?
+    let block: Vec<u8> = []
+    for i in 0..4096 { append_sample(mut block, (i % 12).to_i64() - 6, 2) }
+    let packet = e.encode_frame(block)?
+    let d = Decoder.from_streaminfo(e.streaminfo())?
+    assert std.bytes.eq(d.decode_frame(packet)?.pcm_le, block)
+    reject_pcm(mut e, [0, 8])
+    assert !e.finished
+    assert e.total == 4096
+    let h = e.encode_frame_into([0; 16], mut packet)?
+    assert h.position == .Frame(1)
+    assert h.samples_per_channel == 8
+    assert e.total == 4104
+    assert e.finished
+}
+
+test "maximal wasted-bit runs leave a single signed bit at depth 4 and 31" {
+    for bits in [4u8, 31] {
+        let f = pcm_format(16000, 1, bits)
+        let pcm: Vec<u8> = []
+        let low = -(1i64 << (bits.to_i64() - 1))
+        for _ in 0..32 { append_sample(mut pcm, low, f.frame_bytes()?) }
+        roundtrip(f, pcm)?
+        pcm.clear()
+        let width = f.frame_bytes()?
+        for _ in 0..16 {
+            append_sample(mut pcm, low, width)
+            append_sample(mut pcm, 0, width)
+        }
+        let raw = roundtrip(f, pcm)?
+        assert std.bytes.eq(raw[42..48], [255, 248, 0x65, 0, 0, 31])
+        assert (raw[49] & 0x80) == 0
+        assert (raw[49] & 1) == 1
+        if bits == 31 {
+            assert std.bytes.eq(raw[50..53], [0; 3])
+            assert (raw[53] & 0xfc) == 4
+        } else {
+            assert (raw[50] >> 5) == 1
+        }
+    }
+}

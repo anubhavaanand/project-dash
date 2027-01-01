@@ -1,0 +1,104 @@
+namespace regex
+
+test "exact regex literals preserve scalar boundaries and byte widths" {
+    let bytes: Vec<u8> = Vec.new()
+    let mask: u64 = 0
+    let scalars: [u64; 9] = [0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000, 0xFFFF, 0x10000, 0x10FFFF]
+    for c in scalars {
+        let fs = fixed_scalar(pat_one(c))
+        let before = bytes.len()
+        literal_push(mut bytes, mut mask, fs)
+        assert bytes.len() == before + fs.width
+    }
+    assert mask == 0
+    assert std.bytes.eq(bytes, b"\x7F\xC2\x80\xDF\xBF\xE0\xA0\x80\xED\x9F\xBF\xEE\x80\x80\xEF\xBF\xBF\xF0\x90\x80\x80\xF4\x8F\xBF\xBF")
+}
+
+test "surrogates and virtual or oversized code points never supply regex literal bytes" {
+    let bytes: Vec<u8> = [65]
+    let invalid: [u64; 5] = [0xD800, 0xDFFF, 0x110000, 0xFFFF_FFFF, 0x1_0000_0041]
+    for c in invalid {
+        assert fixed_scalar(pat_one(c)).width == 0
+        literal_push_scalar(c, mut bytes)
+        assert std.bytes.eq(bytes, b"A")
+    }
+}
+
+priv fn assert_leads(got: Vec<RequiredLiteral>, want: [(str, bool)]) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        let (wt, wf) = want[i]
+        assert got[i].text == wt && got[i].fold == wf
+    }
+}
+
+test "Parsed.lead_literals handles Any and AsciiOnly domains soundly" {
+    let p_ts = parse_runtime(r"(?i)trace_s=\w+")?
+    assert_leads(p_ts.lead_literals(), [("trace_", true)])
+    assert_leads(p_ts.lead_literals(.Any), [("trace_", true)])
+    assert_leads(p_ts.lead_literals(.AsciiOnly), [("trace_s=", true)])
+    assert p_ts.info().lead_literals.len() == 0
+
+    let p_ms = parse_runtime("(?i)ms=[89][0-9]{2}")?
+    assert_leads(p_ms.lead_literals(.Any), [("m", true)])
+    assert_leads(p_ms.lead_literals(.AsciiOnly), [("ms=", true)])
+
+    let p_ask = parse_runtime("(?i)ask[0-9]+")?
+    assert_leads(p_ask.lead_literals(.Any), [("a", true)])
+    assert_leads(p_ask.lead_literals(.AsciiOnly), [("ask", true)])
+
+    // Mixed inline (?i) is an ASCII-fold over-approximation; PatternInfo.lead_literals stays exact.
+    assert_leads(parse_runtime("(?i:ab)C")?.lead_literals(), [("abC", true)])
+    let p_mix = parse_runtime("foo(?i)bar")?
+    assert_leads(p_mix.lead_literals(), [("foobar", true)])
+    let p_mix_ex = p_mix.info().lead_literals
+    assert p_mix_ex.len() == 1 && p_mix_ex[0] == "foo"
+
+    // Alternations, optionality, and per-branch fold propagation.
+    assert_leads(parse_runtime("((?i:foo)|BAR)[0-9]+")?.lead_literals(), [("foo", true), ("BAR", false)])
+    assert parse_runtime("(?i)(foo|bar)?")?.lead_literals().len() == 0
+    assert_leads(parse_runtime("(?i)a{3}b")?.lead_literals(), [("aaab", true)])
+
+    // Already-folded class set-ops and Unicode fold twins (s/U+017F, k/U+212A).
+    for pat in ["(?i)[ab&&Ab]", "(?i)[sb&&\u{017f}b]", "(?i)[kb&&\u{212a}b]"] {
+        let p = parse_runtime(pat)?
+        assert p.lead_literals(.Any).len() == 0
+        assert p.lead_literals(.AsciiOnly).len() == 0
+    }
+    let p_ss = parse_runtime("(?i)[s&&\u{017f}]")?
+    assert p_ss.lead_literals(.Any).len() == 0
+    assert_leads(p_ss.lead_literals(.AsciiOnly), [("s", true)])
+
+    // AsciiOnly narrows mixed ASCII/non-ASCII sets and clamps ranges crossing 128; never emits "".
+    let p_ae = parse_runtime("[aé]bc")?
+    assert p_ae.lead_literals(.Any).len() == 0
+    assert_leads(p_ae.lead_literals(.AsciiOnly), [("abc", false)])
+    assert_leads(parse_runtime("[\\x7f-\\u{00ff}]x")?.lead_literals(.AsciiOnly), [("\x7fx", false)])
+    assert parse_runtime("[\\x7e-\\u{00ff}]x")?.lead_literals(.AsciiOnly).len() == 0
+    assert parse_runtime("é")?.lead_literals(.AsciiOnly).len() == 0
+    assert parse_runtime("(?i)a|é")?.lead_literals(.AsciiOnly).len() == 0
+
+    // Exact non-ASCII scalars kept under .Any; folded non-ASCII stops the prefix.
+    let p_cafe = parse_runtime("café")?
+    assert_leads(p_cafe.lead_literals(.Any), [("café", false)])
+    assert_leads(p_cafe.lead_literals(.AsciiOnly), [("caf", false)])
+    assert_leads(parse_runtime("(?i)café")?.lead_literals(.Any), [("caf", true)])
+    assert_leads(parse_runtime("(?i:ab)é")?.lead_literals(.Any), [("abé", true)])
+
+    // Raw high bytes under (?-u) are excluded under .Any and dropped from 0..128 under .AsciiOnly.
+    let p_raw = parse_runtime(r"(?-u)[a\x80]b")?
+    assert p_raw.lead_literals(.Any).len() == 0
+    assert_leads(p_raw.lead_literals(.AsciiOnly), [("ab", false)])
+    assert_leads(parse_runtime("(?-u)(?i)ms=")?.lead_literals(.Any), [("ms=", true)])
+
+    // LITERAL_LIMIT does not propagate fold from an un-appended trailing atom; 64-arm cap holds.
+    let long_pat = "1234567890123456789012345678901234567890123456789012345678901234(?i:a)"
+    let long_ls = parse_runtime(long_pat)?.lead_literals()
+    assert long_ls.len() == 1 && long_ls[0].text.len() == 64 && !long_ls[0].fold
+    assert parse_runtime("(?i)(a|b){6}")?.lead_literals().len() == 64
+    assert parse_runtime("(?i)(a|b){7}")?.lead_literals().len() == 64
+
+    // HaystackKind derives Copy, Eq, Show.
+    let k: HaystackKind = .AsciiOnly
+    assert k == HaystackKind.AsciiOnly && k != HaystackKind.Any && "$k".len() > 0
+}

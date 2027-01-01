@@ -1,0 +1,575 @@
+namespace flac
+
+priv fn append_sample(mut pcm: Vec<u8>, value: i64, width: u64) {
+    for i in 0..width { pcm.push((value >> (8 * i).to_i64()).to_u8()) }
+}
+
+priv fn expect_audio(stream: [u8], f: Format, pcm: [u8])
+    needs { std.test.Asserts } fails { Error }
+{
+    let decoded = decode(stream, pcm.len())?
+    assert decoded.format == f
+    assert std.bytes.eq(decoded.pcm_le, pcm)
+}
+
+priv fn reject_stream(stream: [u8], limit: u64, expected: Error) needs { std.test.Asserts } {
+    let pcm: Vec<u8> = [55]
+    assert (try decode_into(stream, limit, mut pcm)) is .Err(e) && e == expected
+    assert pcm.len() == 0
+}
+
+priv fn reject_packet(mut d: Decoder, packet: [u8], expected: Error) needs { std.test.Asserts } {
+    let pcm: Vec<u8> = [55]
+    assert (try d.decode_frame_into(packet, mut pcm)) is .Err(e) && e == expected
+    assert pcm.len() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_decode(mut d: Decoder, packet: [u8], mut pcm: Vec<u8>) -> FrameInfo fails { Error } {
+    d.decode_frame_into(packet, mut pcm)?
+}
+
+priv fn rice_pcm() -> Vec<u8> fails { std.Malformed } {
+    std.text.from_hex(std.text.join([
+        "f8fff9fffafffbfffcfffdfffeffffff00000100020003000400050006000700f8fff9fffaff",
+        "fbfffcfffdfffeffffff00000100020003000400050006000800080008000800080008000800",
+        "0800",
+    ], ""))?
+}
+
+test "known Rice frame replaces old PCM at the exact output limit" {
+    let stream = rice_stream()?
+    let expected = rice_pcm()?
+    let f = pcm_format(48000, 1, 16)
+    assert probe(stream)? == Info { format: f, samples_per_channel: 39 }
+    expect_audio(stream, f, expected)?
+    for limit in [0u64, 77] { reject_stream(stream, limit, .OutputTooLarge) }
+    for limit in [78u64, 1000] {
+        let pcm: Vec<u8> = [0xaa]
+        assert decode_into(stream, limit, mut pcm)? == f
+        assert pcm == expected
+    }
+}
+
+test "unknown totals still enforce output limits and frame checksums" {
+    let stream = rice_stream()?
+    assert stream.len() == 123
+    reject_stream(stream[..122], 78, .Truncated)
+    stream.push(0)
+    reject_stream(stream, 78, .Malformed)
+    stream.truncate(123)
+    stream[122] ^= 1
+    reject_stream(stream, 1000, .ChecksumMismatch)
+    stream[122] ^= 1
+    stream[26] ^= 1
+    reject_stream(stream, 78, .ChecksumMismatch)
+    stream[26] ^= 1
+    for total in [38u8, 40] {
+        stream[25] = total
+        reject_stream(stream, 1000, .Malformed)
+    }
+    stream[25] = 0
+    assert probe(stream)?.samples_per_channel == 0
+    let expected = rice_pcm()?
+    assert decode(stream, 78)?.pcm_le == expected
+    reject_stream(stream, 77, .OutputTooLarge)
+    for i in 26..42 { stream[i] = 0 }
+    assert decode(stream, 78)?.pcm_le == expected
+    stream[122] ^= 1
+    reject_stream(stream, 78, .ChecksumMismatch)
+}
+
+test "packet and stream decoders enforce frame sizes independently of total" {
+    let stream = rice_stream()?
+    let d = Decoder.from_streaminfo(stream[8..42])?
+    assert d.decode_frame(stream[86..])?.pcm_le.len() == 78
+    stream[25] = 10
+    let short = Decoder.from_streaminfo(stream[8..42])?
+    assert (try short.decode_frame(stream[86..])) is .Err(.Malformed)
+    stream[25] = 39
+    for (min, max) in [(38u8, 0u8), (0, 36)] {
+        stream[14] = min
+        stream[17] = max
+        let bounded = Decoder.from_streaminfo(stream[8..42])?
+        reject_packet(mut bounded, stream[86..], .Malformed)
+        reject_stream(stream, 78, .Malformed)
+    }
+    stream[122] ^= 1
+    reject_packet(mut d, stream[86..], .ChecksumMismatch)
+}
+
+test "short packets must end at the declared total in frame or sample numbering" {
+    let raw = six_channels()?
+    for total in [0u8, 15, 16, 23, 24, 25] {
+        raw[25] = total
+        let d = Decoder.from_stream_header(raw[..108])?
+        if total == 0 || total == 24 {
+            assert d.decode_frame(raw[135..])?.info.position == .Frame(1)
+        } else {
+            reject_packet(mut d, raw[135..], .Malformed)
+        }
+    }
+    // Frame 1 covers samples [16, 32) and meets min_block even when total falls short.
+    let full = std.text.from_hex("fff86058010fa700e4a800f0ed00fd320009770015bc0022011d17")?
+    for total in [20u8, 31, 32] {
+        raw[25] = total
+        let d = Decoder.from_stream_header(raw[..108])?
+        if total == 32 {
+            assert d.decode_frame(full)?.info.position == .Frame(1)
+        } else {
+            reject_packet(mut d, full, .Malformed)
+        }
+    }
+    let packet = std.text.from_hex("fff96002ebae8003ef00d6eefe")?
+    for total in [0u64, 48003, 48004, 48005] {
+        let body: [u8; 34] = [0; 34]
+        write_streaminfo(pcm_format(48000, 1, 8), 0, 0, total, [0; 16], mut body)
+        body[0] = 0
+        body[1] = 16
+        let d = Decoder.from_streaminfo(body)?
+        if total == 0 || total == 48004 {
+            let pcm: Vec<u8> = [0x55]
+            let h = d.decode_frame_into(packet, mut pcm)?
+            assert h.position == .Sample(48000)
+            assert h.samples_per_channel == 4
+            assert std.bytes.eq(pcm, [0xd6; 4])
+        } else {
+            reject_packet(mut d, packet, .Malformed)
+        }
+    }
+}
+
+priv fn six_channels() -> Vec<u8> fails { std.Malformed } {
+    std.text.from_hex(std.text.join([
+        "664c614300000022001000100000000000000bb80af000000018a95ab13b4775a6f5f5732e3e",
+        "dca05aa103000012000000000000000000000000000000000000840000282000000041414141",
+        "4141414141414141414141414141414141414141414141414141414100000000fff86058000f",
+        "b200e4a800f0ed00fd320009770015bc002201e61afff8605801079f00216b002db00039f500",
+        "463a00527f005ec40f58",
+    ], ""))?
+}
+
+test "six-channel packets support seeking, exact framing and allocation-free reuse" {
+    let raw = six_channels()?
+    let d = Decoder.from_stream_header(raw[..108])?
+    assert d.info().format == pcm_format(48000, 6, 16)
+    assert d.info().samples_per_channel == 24
+    assert d.max_frame_bytes() == 192
+    let first = raw[108..135]
+    let last = raw[135..]
+    let whole = decode(raw, 288)?
+    assert whole.format == pcm_format(48000, 6, 16)
+    let expected: Vec<u8> = []
+    for i in 0..24 {
+        let base = if i < 16 { -7000i64 } else { 8555i64 }
+        for ch in 0..6 { append_sample(mut expected, base + 3141 * ch.to_i64(), 2) }
+    }
+    assert whole.pcm_le == expected
+    let pcm: Vec<u8> = Vec.with_capacity(192)
+    let tail = d.decode_frame_into(last, mut pcm)?
+    assert tail.samples_per_channel == 8
+    assert tail.position == .Frame(1)
+    assert std.bytes.eq(pcm, whole.pcm_le[192..])
+    let start = d.decode_frame_into(first, mut pcm)?
+    assert start.samples_per_channel == 16
+    assert start.position == .Frame(0)
+    assert std.bytes.eq(pcm, whole.pcm_le[..192])
+    assert d.decode_frame_into(last, mut pcm)? == tail
+    assert warm_decode(mut d, first, mut pcm)? == start
+    assert std.bytes.eq(pcm, whole.pcm_le[..192])
+    assert warm_decode(mut d, last, mut pcm)? == tail
+    assert std.bytes.eq(pcm, whole.pcm_le[192..])
+    reject_packet(mut d, raw[108..], .Malformed)
+    for cut in [0u64, 3, 10] { reject_packet(mut d, first[..cut], .Truncated) }
+}
+
+test "eight-bit streams decode signed mono and left-side samples from container headers" {
+    let mono = std.text.from_hex(std.text.join([
+        "664c6143000000220010001000000000000003e800700000002020781eb8eb79fae56a2d9ef9",
+        "b33045c203000012000000000000000000000000000000000000840000282000000041414141",
+        "4141414141414141414141414141414141414141414141414141414100000000fff86002000f",
+        "1102807f9ca3aab1b8bfc6cdd4dbe2e9f0f7c50efff86002010f0402fe050c131a21282f363d",
+        "444b525960676cc3",
+    ], ""))?
+    let expected = std.text.from_hex(
+        "807f9ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b52596067"
+    )?
+    expect_audio(mono, pcm_format(16000, 1, 8), expected)?
+    let stereo = std.text.from_hex(std.text.join([
+        "664c614300000022001000100000000000000ac44270000000203c09bdf5bec8b0816acbd7e0",
+        "f977faf203000012000000000000000000000000000000000000840000282000000041414141",
+        "4141414141414141414141414141414141414141414141414141414100000000fff86082000f",
+        "1a00ff10009159d1759acf7439e6fff86082010f0f000a10009159d1759acf7492d1",
+    ], ""))?
+    let pairs = std.text.from_hex(std.text.join([
+        "fffdff02fffcff03fffdff02fffeff00fffffffeff00ffffff01ff00fffeffff0a080a0d0a07",
+        "0a0e0a080a0d0a090a0b0a0a0a090a0b0a0a0a0c0a0b0a090a0a",
+    ], ""))?
+    expect_audio(stereo, pcm_format(44100, 2, 8), pairs)?
+    let body = Decoder.from_streaminfo(stereo[8..42])?
+    let second = body.decode_frame(stereo[128..148])?
+    assert second.info.position == .Frame(1)
+    assert second.info.samples_per_channel == 16
+    assert std.bytes.eq(second.pcm_le, pairs[32..])
+    let dfla: Vec<u8> = [0, 0, 0, 0, 128, 0, 0, 34]
+    dfla.push_bytes(stereo[8..42])
+    let d = Decoder.from_dfla(dfla)?
+    let first = d.decode_frame(stereo[108..128])?
+    assert first.info.position == .Frame(0)
+    assert first.info.samples_per_channel == 16
+    assert std.bytes.eq(first.pcm_le, pairs[..32])
+}
+
+test "all stereo assignments reconstruct odd differences and reject range overflow" {
+    let expected = std.text.from_hex("00000100ffff0000ff7f00800080ff7f")?
+    let f = pcm_format(48000, 2, 16)
+    let packet1 = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb802f0000000048554103d8ae306b7a95be0cd",
+        "d3d31352fff86018000310020000ffff7fff8000020001000080007fffd953",
+    ], ""))?
+    expect_audio(packet1, f, expected)?
+    let packet8 = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb802f0000000048554103d8ae306b7a95be0cd",
+        "d3d31352fff860880003b9020000ffff7fff800002ffffffffdffff000100b3b",
+    ], ""))?
+    expect_audio(packet8, f, expected)?
+    let packet9 = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb802f0000000048554103d8ae306b7a95be0cd",
+        "d3d31352fff8609800031b02ffffffffdffff0001020001000080007fff0273b",
+    ], ""))?
+    expect_audio(packet9, f, expected)?
+    let packet10 = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb802f0000000048554103d8ae306b7a95be0cd",
+        "d3d31352fff860a80003fa020000ffffffffffff02ffffffffdffff00010c83b",
+    ], ""))?
+    expect_audio(packet10, f, expected)?
+    let overflow = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb802f000000004d41d8cd98f00b204e9800998",
+        "ecf8427efff860880003b900800000000080abad",
+    ], ""))?
+    reject_stream(overflow, 64, .Malformed)
+    let d = Decoder.from_streaminfo(overflow[8..42])?
+    reject_packet(mut d, overflow[42..], .Malformed)
+}
+
+test "one-bit verbatim samples restore 30 or 31 wasted bits" {
+    let inherited = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb801e0000000109a3aa3b926f0524be0f91dd8",
+        "54904418fff86000000fc70300000006aaa8953d",
+    ], ""))?
+    let explicit = std.text.from_hex(std.text.join([
+        "664c614380000022001000100000000000000bb801f000000010b77e4fc6638f66695e9c229a",
+        "ea33aafcfff8600e000feb03000000035554001a",
+    ], ""))?
+    for depth in [31u8, 32] {
+        let stream = if depth == 31 { inherited.view_of() } else { explicit.view_of() }
+        let pcm: Vec<u8> = []
+        for _ in 0..8 {
+            append_sample(mut pcm, -(1i64 << (depth.to_i64() - 1)), 4)
+            append_sample(mut pcm, 0, 4)
+        }
+        let f = pcm_format(48000, 1, depth)
+        assert probe(stream)?.format == f
+        expect_audio(stream, f, pcm)?
+    }
+}
+
+priv fn check_antiphase(stream: [u8], depth: u8, offset: u64)
+    needs { std.test.Asserts } fails { Error }
+{
+    let f = pcm_format(48000, 2, depth)
+    let width = (depth.to_u64() + 7) / 8
+    let limit = 1i64 << (depth.to_i64() - 1)
+    let expected: Vec<u8> = []
+    for _ in 0..8 {
+        for sample in [limit - 1, -limit, -limit, limit - 1] {
+            append_sample(mut expected, sample, width)
+        }
+    }
+    expect_audio(stream, f, expected)?
+    let d = Decoder.from_stream_header(stream[..offset])?
+    assert d.max_frame_bytes() == 32 * width
+    let pcm: Vec<u8> = Vec.with_capacity(d.max_frame_bytes())
+    let info = d.decode_frame_into(stream[offset..], mut pcm)?
+    assert info.position == .Frame(0)
+    assert info.samples_per_channel == 16
+    assert pcm == expected
+    assert warm_decode(mut d, stream[offset..], mut pcm)? == info
+    assert pcm == expected
+}
+
+test "mid-side extremes sign-extend through 33 bits and ignore channel-mask tags" {
+    let tagged = std.text.from_hex(std.text.join([
+        "664c614300000022001000100000000000000bb802300000001060fba88b249333125bfb6a4f",
+        "6051fdb28400003400000000010000002800000057415645464f524d4154455854454e534942",
+        "4c455f4348414e4e454c5f4d41534b3d307830303033fff860a0000f8f02ffffffffffffffff",
+        "027c5f17c5f17c5f17c5f1b805",
+    ], ""))?
+    check_antiphase(tagged, 4, 98)?
+    let twelve = std.text.from_hex(std.text.join([
+        "664c614300000022001000100000000000000bb802b000000010945739820dcd70899307b116",
+        "f19c21a881000028000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000fff860a4000f2402ffffffffffffffffffffffffffffffffffffffff",
+        "ffffffff027ffc005fff0017ffc005fff0017ffc005fff0017ffc005fff0013f8e",
+    ], ""))?
+    check_antiphase(twelve, 12, 86)?
+    let twenty = std.text.from_hex(std.text.join([
+        "664c614300000022001000100000000000000bb80330000000104bc3b1ed4c9ce1d5125c59b4",
+        "168f0cd181000054000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000fff860aa000f0802ffffffffffffffffffffffffffff",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffff027ffffc00005fffff000017",
+        "ffffc00005fffff000017ffffc00005fffff000017ffffc00005fffff00001761c",
+    ], ""))?
+    check_antiphase(twenty, 20, 130)?
+    let wide = std.text.from_hex(std.text.join([
+        "664c614300000022001000100000000000000bb803f000000010892c107ee55c1049256417e7",
+        "4e89be7581000028000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000fff860ae000fa302ffffffffffffffffffffffffffffffffffffffff",
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "ffffffffffff027fffffffc00000005ffffffff000000017fffffffc00000005ffffffff0000",
+        "00017fffffffc00000005ffffffff000000017fffffffc00000005ffffffff000000017439",
+    ], ""))?
+    check_antiphase(wide, 32, 86)?
+    // Constant mid -1; side starts at 2^32 - 1 with tap -1 and fifteen zero residuals.
+    let lpc = wide[..42].to_vec()
+    lpc[4] = 128
+    lpc.push_bytes(std.text.from_hex("fff860ae000fa300ffffffff407fffffff883003fff89753")?)
+    check_antiphase(lpc, 32, 42)?
+}
+
+test "order-one LPC restores a 32-bit mid ramp and descending side" {
+    let raw = std.text.from_hex(std.text.join([
+        "664c614380000022004000400000000000000ac443f000000040c4aae5d6b2e41c9d577c0b96",
+        "6db41985fff860ae003f3340fff85ee010200a49249249249249249249249249249249249249",
+        "24924924900000000ca204016db6db6db6db6db6db6db6db6db6db6db6db6db6db6db6d88cc8",
+    ], ""))?
+    let expected: Vec<u8> = []
+    for i in 0..64 {
+        append_sample(mut expected, -499949, 4)
+        append_sample(mut expected, -500050 + i.to_i64() * 2, 4)
+    }
+    expect_audio(raw, pcm_format(44100, 2, 32), expected)?
+}
+
+test "eight-bit stereo and planar multichannel packing checks reconstructed range" {
+    let dst: [u8; 9] = [0; 9]
+    assert pack_8(8, 2, [100, -40], 1, mut dst[..2]) != 0
+    assert pack_8(9, 2, [-40, -100], 1, mut dst[..2]) != 0
+    assert pack_8(10, 2, [127, 1], 1, mut dst[..2]) != 0
+    assert pack_8(10, 2, [0, -1], 1, mut dst[..2]) == 0
+    assert std.bytes.eq(dst[..2], [0, 1])
+    assert pack_8(8, 2, [-128, -255], 1, mut dst[..2]) == 0
+    assert std.bytes.eq(dst[..2], [128, 127])
+    let samples = [-128i64, 127, 1, -1, 0, 42]
+    assert pack_8(2, 3, samples, 2, mut dst[..6]) == 0
+    assert std.bytes.eq(dst[..6], [128, 1, 0, 127, 255, 42])
+    samples[0] = -129
+    assert pack_8(2, 3, samples, 2, mut dst[..6]) != 0
+    assert pack_multi_24(3, [-8388608, 8388607, 0x123456], 1, mut dst) == 0
+    assert std.bytes.eq(dst, [0, 0, 128, 255, 255, 127, 86, 52, 18])
+    assert pack_multi_24(3, [0, 8388608, 0], 1, mut dst) != 0
+    assert pack_multi_24(3, [-8388609, 0, 0], 1, mut dst) != 0
+    for bad in [8388608i64, -8388609] {
+        assert pack_multi_24(3, [0, 0, bad], 1, mut dst) != 0
+    }
+}
+
+test "32-bit packing handles both side extrema and flags a difference of 2^32" {
+    let lo = -2147483648i64
+    let hi = 2147483647i64
+    let span = hi - lo
+    let dst: [u8; 16] = [0; 16]
+    assert pack_32(0, 1, [lo, hi], 2, mut dst[..8]) == 0
+    assert std.bytes.eq(dst[..8], [0, 0, 0, 128, 255, 255, 255, 127])
+    assert pack_32(0, 1, [lo - 1, 0], 2, mut dst[..8]) != 0
+    assert pack_32(0, 1, [0, hi + 1], 2, mut dst[..8]) != 0
+    for (kind, planar) in [
+        (1u8, [lo, hi, hi, lo]), (8, [lo, hi, -span, span]),
+        (9, [-span, span, hi, lo]), (10, [-1, -1, -span, span]),
+    ] {
+        dst = [0xaa; 16]
+        assert pack_32(kind, 2, planar, 2, mut dst[..16]) == 0
+        assert std.bytes.eq(dst[..8], [0, 0, 0, 128, 255, 255, 255, 127])
+        assert std.bytes.eq(dst[8..], [255, 255, 255, 127, 0, 0, 0, 128])
+    }
+    for (kind, planar) in [
+        (8u8, [lo, -span - 1]), (8, [hi - 1, span]), (8, [hi, -1]),
+        (9, [-span - 1, hi]), (9, [1, hi]),
+        (10, [-1, -span - 1]), (10, [0, -span - 1]), (10, [0, span]), (10, [hi, 1]),
+    ] {
+        assert pack_32(kind, 2, planar, 1, mut dst[..8]) != 0
+    }
+    assert pack_32(2, 3, [lo, 0x01020304, hi], 1, mut dst[..12]) == 0
+    assert std.bytes.eq(dst[..12], [0, 0, 0, 128, 4, 3, 2, 1, 255, 255, 255, 127])
+    for bad in [[lo, 0, hi + 1], [0, hi + 1, 0], [lo - 1, 0, 0]] {
+        assert pack_32(2, 3, bad, 1, mut dst[..12]) != 0
+    }
+}
+
+test "narrow packing checks the declared depth before sign extension" {
+    let dst: [u8; 16] = [0; 16]
+    for depth in [4u64, 12, 20, 31] {
+        let limit = 1i64 << (depth - 1).to_i64()
+        let width = (depth + 7) / 8
+        let need = width * 2
+        let values = [-limit, -1, 0, limit - 1]
+        let expected: Vec<u8> = []
+        for x in values { append_sample(mut expected, x, width) }
+        dst = [0xaa; 16]
+        assert pack_narrow(0, 1, depth, values, 4, mut dst[..4 * width]) == 0
+        assert std.bytes.eq(dst[..expected.len()], expected)
+        for bad in [-limit - 1, limit] {
+            assert pack_narrow(0, 1, depth, [bad, 0], 2, mut dst[..need]) != 0
+        }
+        let span = 2 * limit - 1
+        for (kind, planar) in [
+            (1u8, [-limit, limit - 1]), (8, [-limit, -span]),
+            (9, [span, -limit]), (10, [-1, span]),
+        ] {
+            expected.clear()
+            let left = if kind <= 8 { -limit } else { limit - 1 }
+            append_sample(mut expected, left, width)
+            append_sample(mut expected, -1 - left, width)
+            dst = [0xaa; 16]
+            assert pack_narrow(kind, 2, depth, planar, 1, mut dst[..need]) == 0
+            assert std.bytes.eq(dst[..need], expected)
+        }
+        for (kind, planar) in [
+            (8u8, [-limit, 1]), (8, [-limit, -span - 1]),
+            (9, [span, 1 - limit]), (10, [-1, -span - 1]),
+        ] {
+            assert pack_narrow(kind, 2, depth, planar, 1, mut dst[..need]) != 0
+        }
+    }
+    for depth in [3u64, 8, 16, 24, 32, 33] {
+        assert pack_narrow(0, 1, depth, [0], 1, mut dst) != 0
+    }
+    dst = [0xaa; 16]
+    assert pack_narrow(2, 3, 12, [-1, 0, -2048], 1, mut dst[..6]) == 0
+    assert std.bytes.eq(dst[..6], [255, 255, 0, 0, 0, 248])
+    assert pack_narrow(2, 3, 12, [-1, 0, 2048], 1, mut dst[..6]) != 0
+    assert pack_narrow(2, 3, 12, [2048, 0, -1], 1, mut dst[..6]) != 0
+}
+
+priv fn check_packed(width: u64, kind: u8, left: [i64], right: [i64])
+    needs { std.test.Asserts }
+{
+    let n = left.len()
+    let limit = 1i64 << (width * 8 - 1).to_i64()
+    let expected: Vec<u8> = []
+    let a: [i64; 6] = [0; 6]
+    let b: [i64; 6] = [0; 6]
+    let bad = false
+    for i in 0..n {
+        let l = left[i]
+        let r = right[i]
+        if l < -limit || l >= limit { bad = true }
+        append_sample(mut expected, l, width)
+        if kind != 0 {
+            if r < -limit || r >= limit { bad = true }
+            append_sample(mut expected, r, width)
+        }
+        a[i] = if kind == 9 { l - r } else if kind == 10 { (l + r) >> 1 } else { l }
+        b[i] = if kind == 9 || kind == 1 { r } else { l - r }
+    }
+    let end = expected.len()
+    let dst: [u8; 37] = [0xbd; 37]
+    let status = if width == 2 {
+        pack_16(kind, a[..n], b[..n], mut dst[..end])
+    } else {
+        pack_24(kind, a[..n], b[..n], mut dst[..end])
+    }
+    assert (status != 0) == bad
+    assert std.bytes.eq(dst[..end], expected)
+    assert dst[end] == 0xbd
+}
+
+test "16 and 24 bit packers report overflow while preserving wrapped bytes and guards" {
+    for width in [2u64, 3] {
+        let lo = -(1i64 << (width * 8 - 1).to_i64())
+        let hi = -lo - 1
+        for kind in [0u8, 1, 8, 9, 10] {
+            let left = [lo, hi, -1, 0, 257, -70]
+            let right = [hi, lo, 0, -1, 1, -256]
+            if width == 3 {
+                left[4] = 0x123456
+                left[5] = -0x654321
+                right[4] = 0x234567
+                right[5] = -0x74cb51
+            }
+            for n in [5u64, 6] { check_packed(width, kind, left[..n], right[..n]) }
+            for i in [0u64, 5] {
+                let l = left
+                let r = right
+                l[i] = if i == 0 { hi + 1 } else { lo - 1 }
+                if kind == 8 {
+                    l[i] = lo
+                    r[i] = lo - 1
+                } else if kind == 9 {
+                    l[i] = hi + 1
+                    r[i] = hi
+                } else if kind == 10 {
+                    l[i] = hi + 1
+                    r[i] = hi - 1
+                }
+                check_packed(width, kind, l, r)
+                if kind == 1 {
+                    r[i] = hi + 1
+                    check_packed(width, kind, left, r)
+                }
+            }
+        }
+    }
+}
+
+priv fn const_mono8_frame(variable: bool, number: u8, sample: u8) -> Vec<u8> {
+    let frame: Vec<u8> = [0xff, if variable { 0xf9 } else { 0xf8 }, 0x60, 0x02, number, 15]
+    frame.push(crc8(frame))
+    frame.push(0)
+    frame.push(sample)
+    let crc = crc16(frame)
+    frame.push((crc >> 8).to_u8())
+    frame.push(crc.to_u8())
+    frame
+}
+
+test "Decoder latches blocking strategy only after a valid frame" {
+    let body: [u8; 34] = [0; 34]
+    write_streaminfo(pcm_format(48000, 1, 8), 0, 0, 0, [0; 16], mut body)
+    body[0] = 0
+    body[1] = 16
+    body[2] = 0
+    body[3] = 16
+    let fixed0 = const_mono8_frame(false, 0, 0x11)
+    let fixed1 = const_mono8_frame(false, 1, 0x22)
+    let var0 = const_mono8_frame(true, 0, 0x33)
+    let var16 = const_mono8_frame(true, 16, 0x44)
+
+    let mixed: Vec<u8> = [0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34]
+    mixed.push_bytes(body)
+    mixed.push_bytes(fixed0)
+    mixed.push_bytes(var16)
+    reject_stream(mixed, 64, .Malformed)
+
+    let d = Decoder.from_streaminfo(body)?
+    let bad_crc = var0.clone()
+    bad_crc[10] ^= 1
+    reject_packet(mut d, bad_crc, .ChecksumMismatch)
+    let trailing = var0.clone()
+    trailing.push(0)
+    reject_packet(mut d, trailing, .Malformed)
+
+    let pcm: Vec<u8> = []
+    assert d.decode_frame_into(fixed0, mut pcm)?.position == .Frame(0)
+    assert std.bytes.eq(pcm, [0x11; 16])
+    assert d.decode_frame_into(fixed1, mut pcm)?.position == .Frame(1)
+    assert std.bytes.eq(pcm, [0x22; 16])
+    reject_packet(mut d, var16, .Malformed)
+    assert d.decode_frame_into(fixed0, mut pcm)?.position == .Frame(0)
+
+    let dv = Decoder.from_streaminfo(body)?
+    assert dv.decode_frame_into(var0, mut pcm)?.position == .Sample(0)
+    assert dv.decode_frame_into(var16, mut pcm)?.position == .Sample(16)
+    reject_packet(mut dv, fixed1, .Malformed)
+}

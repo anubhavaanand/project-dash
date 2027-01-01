@@ -1,0 +1,637 @@
+namespace syntax
+
+priv fn cover(line: str, spans: [Span]) needs { std.test.Asserts } {
+    let end: u64 = 0
+    for s in spans {
+        assert s.start == end
+        assert s.end > end
+        assert s.end <= line.len()
+        assert line.is_char_boundary(s.end)
+        end = s.end
+    }
+    assert end == line.len()
+}
+
+priv fn same_spans(a: [Span], b: [Span]) needs { std.test.Asserts } {
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i] == b[i] }
+}
+
+priv fn walk(mut lexer: Lexer, line: str, spans: [Span]) needs { std.test.Asserts } {
+    if line.len() == 0 {
+        assert next(mut lexer, line, 0) == Run { end: 0, tone: .Plain }
+    }
+    for s in spans {
+        let run = next(mut lexer, line, s.start)
+        assert run.end == s.end
+        assert run.tone == s.tone
+    }
+}
+
+/// Compare both public APIs and the bounded scanner, including the hidden cursor fields.
+priv fn checked(mut lexer: Lexer, line: str) -> Vec<Span> needs { std.test.Asserts } {
+    let bounded = lexer
+    let stepped = lexer
+    let spans: Vec<Span> = Vec.new()
+    let other: Vec<Span> = Vec.new()
+    lex_line(mut lexer, line, mut spans)
+    cover(line, spans)
+    let spent = syntax_lex_line_budgeted(mut bounded, line, mut other, line.len())
+    assert spent <= line.len()
+    same_spans(spans, other)
+    assert bounded == lexer
+    walk(mut stepped, line, spans)
+    assert stepped == lexer
+    move spans
+}
+
+priv fn scan(name: str, line: str) -> Vec<Span> needs { std.test.Asserts } {
+    let lexer = start(name)
+    checked(mut lexer, line)
+}
+
+priv fn span_at(spans: [Span], pos: u64, text: str, tone: Tone) needs { std.test.Asserts } {
+    let i: u64 = 0
+    while i < spans.len() {
+        if spans[i].start >= pos { break }
+        i += 1
+    }
+    assert i < spans.len()
+    assert spans[i].start == pos
+    assert spans[i].end == pos + text.len()
+    assert spans[i].tone == tone
+}
+
+priv fn tokens(mut lex: Lexer, line: str, wants: [(str, Tone)]) needs { std.test.Asserts } {
+    let spans = checked(mut lex, line)
+    let pos: u64 = 0
+    for pair in wants {
+        let (text, tone) = pair
+        let at = std.bytes.find(line, pos, line.len(), text)
+        assert at < line.len()
+        span_at(spans, at, text, tone)
+        pos = at + text.len()
+    }
+}
+
+priv fn expect(name: str, line: str, wants: [(str, Tone)]) needs { std.test.Asserts } {
+    let lex = start(name)
+    tokens(mut lex, line, wants)
+    assert lex.state() is .Normal
+}
+
+priv fn whole(mut lex: Lexer, line: str, tone: Tone) needs { std.test.Asserts } {
+    let spans = checked(mut lex, line)
+    assert spans.len() == 1
+    assert spans[0].tone == tone
+}
+
+priv fn single(name: str, line: str, tone: Tone) needs { std.test.Asserts } {
+    let lex = start(name)
+    whole(mut lex, line, tone)
+    assert lex.state() is .Normal
+}
+
+priv fn finish(mut lex: Lexer, line: str, from: u64) needs { std.test.Asserts } {
+    let at = from
+    while at < line.len() {
+        let run = next(mut lex, line, at)
+        assert run.end > at
+        assert run.end <= line.len()
+        at = run.end
+    }
+}
+
+priv fn jump(name: str, line: str, pos: u64, end: u64, tone: Tone) needs { std.test.Asserts } {
+    let lex = start(name)
+    let run = next(mut lex, line, pos)
+    assert run.end == end
+    assert run.tone == tone
+}
+
+priv fn aliases(names: [str], lang: Lang) needs { std.test.Asserts } {
+    for name in names {
+        let padded = " \t${std.text.ascii_upper_str(name)}\r\n"
+        assert lookup_name(padded) == lang
+        assert lookup_name(name) == lang
+        let lex = start(padded)
+        assert lex.language == lang
+        assert (lex.flags == SYNTAX_FLAG_JSX) == (name == "jsx" || name == "tsx")
+        checked(mut lex, "if (a) /x/ // é")
+        lex.reset()
+        assert lex == start(name)
+    }
+}
+
+test "language aliases trim and fold case while only JSX and TSX enable tags" {
+    aliases(["", "bogus", "rusty", "plain", "javascriptx", "typescript12"], .Plain)
+    aliases(["generic"], .Generic)
+    aliases(["blood"], .Blood)
+    aliases(["rs", "rust"], .Rust)
+    aliases(["swift"], .Swift)
+    aliases(["kt", "kts", "kotlin"], .Kotlin)
+    aliases(["js", "ts", "jsx", "tsx", "mts", "cts", "cjs", "mjs",
+        "typescript", "javascript"], .WebScript)
+    aliases(["py", "py3", "python", "python3"], .Python)
+    aliases(["sh", "ksh", "bash", "zsh", "fish", "shell", "console"], .Shell)
+    aliases(["json", "json5", "jsonc"], .Json)
+    aliases(["c", "m", "h", "cc", "mm", "cpp", "cxx", "c++", "hpp", "hxx",
+        "objc", "obj-c", "objectivec", "objective-c"], .C)
+    aliases(["sql", "tsql", "mysql", "plsql", "sqlite", "sqlite3", "postgres",
+        "postgresql"], .Sql)
+    aliases(["yml", "yaml", "toml"], .Config)
+    aliases(["diff", "patch", "udiff"], .Diff)
+    assert start("jsx") != start("js")
+    assert start(" rUsT ") == start("rust")
+    single("unknown", "fn:42:Widget:call()", .Plain)
+}
+
+test "operators and punctuation partition their ASCII sets exactly" {
+    let ops = "+-*/%=<>!&|^~?#$$\\"
+    let punct = "()[]{},;.:@"
+    assert ops.len() == 17
+    assert punct.len() == 11
+    for i in 0..256 {
+        let b = i.to_u8()
+        let op = syntax_is_operator(b)
+        let mark = syntax_is_punctuation(b)
+        assert op == (std.bytes.find_byte(ops, 0, ops.len(), b) < ops.len())
+        assert mark == (std.bytes.find_byte(punct, 0, punct.len(), b) < punct.len())
+        if op { assert !mark }
+    }
+}
+
+test "empty and blank lines replace stale spans" {
+    let lex = start("rs")
+    let out: Vec<Span> = Vec.new()
+    out.push(Span { start: 4, end: 8, tone: .Number })
+    lex_line(mut lex, "", mut out)
+    assert out.len() == 0
+    lex_line(mut lex, "   ", mut out)
+    assert out.len() == 1
+    assert out[0] == Span { start: 0, end: 3, tone: .Space }
+    lex_line(mut lex, "", mut out)
+    assert out.len() == 0
+    jump("rs", "", 0, 0, .Plain)
+}
+
+test "past empty EOF preserves non-script continuations" {
+    for pair in [
+        ("c", "\"q\\\\"), ("diff", "@@ -1 +1 @@"), ("c", "//\\"), ("c", "/*"),
+        ("py", "'''"), ("py", "'x\\"), ("bash", "cat <<\\"),
+        ("bash", "cat <<END"), ("sh", r"$(echo"), ("rust", "/*"), ("generic", "/*"),
+        ("swift", "/*"), ("kt", "/*"), ("sql", "/*"), ("blood", "\"")
+    ] {
+        let (name, line) = pair
+        let lex = start(name)
+        checked(mut lex, line)
+        assert !(lex.state() is .Normal)
+        let before = lex
+        assert next(mut lex, "", 5) == Run { end: 0, tone: .Plain }
+        assert lex == before
+    }
+    for name in ["json", "yaml", "unknown"] {
+        let lex = start(name)
+        assert next(mut lex, "", 5) == Run { end: 0, tone: .Plain }
+        assert lex == start(name)
+    }
+    let a = start("bash")
+    assert next(mut a, "echo hi", 0).end == 4
+    let b = a
+    assert next(mut a, "", 5) == Run { end: 0, tone: .Plain }
+    assert next(mut b, "x", 5) == Run { end: 1, tone: .Plain }
+    assert a == b
+}
+
+priv fn reset_probe(mut lex: Lexer, name: str) needs { std.test.Asserts } {
+    let fresh = start(name)
+    assert restart(mut lex, name)
+    assert lex == fresh
+    assert lex.state() is .Normal
+    let line = "if (a) </a>/ #x"
+    let a = checked(mut lex, line)
+    let b = checked(mut fresh, line)
+    same_spans(a, b)
+    assert lex == fresh
+}
+
+test "reset clears continuation flags and preserves script mode" {
+    for pair in [("jsx", "`abc"), ("ts", "if ("), ("tsx", "/*"), ("c", "/* *\\"),
+        ("c", "\"a\\\\"), ("bash", "cat <<EOF")] {
+        let (name, line) = pair
+        let lex = start(name)
+        checked(mut lex, line)
+        assert lex != start(name)
+        if name == "c" {
+            let bit = if line.byte(0) == '/' { SYNTAX_FLAG_C_BLOCK_STAR } else { SYNTAX_FLAG_C_ESC }
+            assert lex.flags == bit
+        }
+        reset_probe(mut lex, name)
+    }
+    for name in ["jsx", "ts", "bash"] {
+        let lex = cursor(name, "if (x)", 2)
+        assert lex.next_at == 2
+        assert lex.next_fp != 0
+        reset_probe(mut lex, name)
+    }
+    assert start("jsx") != start("js")
+    assert start("ts") != start("tsx")
+}
+
+priv const LEXER_SIZE: u64 = std.mem.size_of<Lexer>()
+priv const SCAN_SIZE: u64 = std.mem.size_of<LexScan>()
+
+test "lexer and scan each occupy 64 bytes" {
+    assert LEXER_SIZE == 64
+    assert SCAN_SIZE == 64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn walk_count(mut lex: Lexer, line: str) -> u64 {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < line.len() {
+        let run = next(mut lex, line, at)
+        if run.end <= at { return 0 }
+        at = run.end
+        count += 1
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fresh_count(name: str, line: str) -> u64 {
+    let lex = start(name)
+    walk_count(mut lex, line)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup_name(name: str) -> Lang { lang_from_name(name) }
+
+@budget(max_heap_allocs: 0)
+priv fn restart(mut lex: Lexer, name: str) -> bool {
+    lex.reset()
+    lex == start(name)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn operator_byte(b: u8) -> bool { syntax_is_operator(b) }
+
+@budget(max_heap_allocs: 0)
+priv fn punctuation_byte(b: u8) -> bool { syntax_is_punctuation(b) }
+
+@budget(max_heap_allocs: 0)
+priv fn pack_prev(p: WsPrev, aux: u32) -> u8 { syntax_tpl_pack_ws_prev(p, aux) }
+
+@budget(max_heap_allocs: 0)
+priv fn unpack_prev(b: u8) -> (WsPrev, u32) { syntax_tpl_unpack_ws_prev(b) }
+
+@budget(max_heap_allocs: 0)
+priv fn fingerprint(s: str, end: u64) -> u64 { syntax_shell_prefix_fp(s, end, s.len()) }
+
+@budget(max_heap_allocs: 0)
+priv fn reserved(name: str, lines: [str], mut out: Vec<Span>) -> u64 {
+    let lex = start(name)
+    let count: u64 = 0
+    for line in lines {
+        lex_line(mut lex, line, mut out)
+        count += out.len()
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn direct(name: str, line: str, pos: u64) -> Run {
+    let lex = start(name)
+    next(mut lex, line, pos)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_at(line: str, pos: u64, cap: u64) -> (WsRegexProbe, u64) {
+    syntax_ws_regex_probe_counted(line, line, pos, line.len(), cap)
+}
+
+test "scanner entry points reuse caller storage without heap allocation" {
+    assert fresh_count("c", "int i;") == 4
+    assert lookup_name(" PostgreSQL ") is .Sql
+    assert !operator_byte('a')
+    assert !punctuation_byte(255)
+    assert operator_byte('+')
+    assert punctuation_byte(':')
+    assert pack_prev(.Decl, 39) == 167
+    let (p, aux) = unpack_prev(167)
+    assert p is .Decl
+    assert aux == 39
+    assert fingerprint("echo", 3) != fingerprint("elmo", 3)
+    assert fingerprint("echo", 2) != fingerprint("echo", 3)
+    assert fingerprint("echo", 3) == fingerprint("echx", 3)
+    assert fingerprint("echo", 3) != fingerprint("echoo", 3)
+    let out: Vec<Span> = Vec.with_capacity(128)
+    assert reserved("ts", ["const x = `", "end`;", "return /x/"], mut out) == 12
+    let decision = direct("bash", r"$(cmd)#tail", 6)
+    assert decision == Run { end: 7, tone: .Operator }
+    for d in [8u64, 9] {
+        let left = std.text.repeat("\"$${", d)
+        let right = std.text.repeat("}\"", d)
+        let text = "${left}x$right"
+        assert reserved("blood", [text.clone()], mut out) == fresh_count("blood", text)
+    }
+    let lex = start("bash")
+    assert walk_count(mut lex, "cat <<EOF") == 4
+    assert lex.state() is .Heredoc { len: 3, .. }
+    assert direct("js", "return /x/", 7) == Run { end: 10, tone: .StringLit }
+    let (probe, cost) = probe_at("return /x/", 7, 8)
+    assert probe is .Allow
+    assert cost == 7
+}
+
+priv fn steps(name: str, line: str, count: u64) needs { std.test.Asserts } {
+    assert fresh_count(name, line) == count
+    assert scan(name, line).len() == count
+}
+
+test "mixed lines have stable token counts in both APIs" {
+    let head = "pub fn read(r#type: str) -> str { let mut x = "
+    let tail = r##"r#"abc"#; return read(x); } @#a12; // ok"##
+    let code = "$head$tail"
+    steps("blood", code, 42)
+    steps("rust", r"'\u{1_f600}'", 1)
+    steps("py", "f(x)# ok", 5)
+    steps("js", "const x = /x/ // ok", 9)
+    steps("sql", r#"select x::"schema"."date"(1);"#, 10)
+    steps("c", "int main() { return 42 + 2; }", 17)
+    steps("rust", "let x: u64 = sum(2, 3) + 1;", 21)
+    steps("swift", "let x: Int = sum(2, 3) + 1; // add", 23)
+    steps("ts", "let x: number = sum(2, 3) + f(1) + 4 // add", 29)
+}
+
+test "line budgets and direct steps agree through multiline transitions" {
+    for row in [
+        ("plain", "plain", "text"), ("blood", "\"\"\"", "\"\"\""),
+        ("rust", "/* /*", "*/ */"), ("swift", "/*", "*/"), ("kotlin", "\"\"\"", "\"\"\""),
+        ("python", "'''", "'''"), ("bash", "cat <<X", "X"), ("json", "[1,", "true]"),
+        ("c", "/*", "*/"), ("sql", "/*", "*/"), ("toml", "key =", "5"),
+        ("diff", "@@ -1 +2 @@", " context"), ("js", "if (", "x) /a/"),
+        ("tsx", "`hi", "end`"), ("jsx", "<a>", "</a>"), ("ts", "/*", "*/"),
+        ("generic", "/*", "*/"), ("postgres", "x::", "varchar(1)"),
+        ("yaml", "dim: 6\" by 4\"", "k: true"), ("bash", "\"hi", "there\""),
+        ("bash", r"$(echo", "x)#tail"), ("blood", "\"$${f(", "1)}\"")
+    ] {
+        let (name, a, b) = row
+        let out: Vec<Span> = Vec.with_capacity(a.len() + b.len())
+        let step = start(name)
+        let count = walk_count(mut step, a) + walk_count(mut step, b)
+        assert reserved(name, [a.clone(), b.clone()], mut out) == count
+        assert restart(mut step, name)
+        let lex = start(name)
+        checked(mut lex, a)
+        assert checked(mut lex, "").len() == 0
+        checked(mut lex, b)
+        assert lex.state() is .Normal
+        reset_probe(mut lex, name)
+    }
+    jump("js", "return /a/g + 3", 7, 11, .StringLit)
+    jump("bash", r"$(cmd)#suffix", 6, 7, .Operator)
+}
+
+test "UTF-8 spans cover whole scalars and raw cursors align forward" {
+    expect("blood", "let 白猫 = \"🚲\" // 日本🦀",
+        [("白猫", .Variable), ("\"🚲\"", .StringLit), ("// 日本🦀", .Comment)])
+    single("rs", "変数", .Variable)
+    single("ts", "\"é🌈\"", .StringLit)
+    jump("rs", "é", 1, 2, .Plain)
+    for raw in 1..4 { jump("blood", "🚲let", raw, 7, .Keyword) }
+}
+
+priv fn atoms(mut r: std.rand.Rng, pool: [str], limit: u64) -> str {
+    let line = ""
+    let n = r.below(limit + 1)
+    for i in 0..n {
+        line.push(pool[r.below(pool.len())])
+    }
+    move line
+}
+
+priv fn mixed(mut r: std.rand.Rng, limit: u64) -> str {
+    atoms(mut r, [
+        "let ", "if", "of", "42", "(", ")", "{}", " ", "\t", "\r", "/", "/[", "/*",
+        "*/", "//", "#", "x", ":", "=", "<", "'", "\"", "\\", r"${", r"$(", "`", ",",
+        "abc", "😺", "λ", "雪", "\u{2028}", "->", "++", "\"\"\"", "r#",
+        "\0", "\u{00a0}", "\u{2029}", "\u{feff}", "<<", "EOF", "]", ";", "\\\\"
+    ], limit)
+}
+
+priv fn random_line(mut lex: Lexer, line: str) needs { std.test.Asserts } {
+    let bounded = lex
+    let larger = lex
+    let stepped = lex
+    let stale = Span { start: 77, end: 84, tone: .Info }
+    let actual: Vec<Span> = Vec.new()
+    let spans: Vec<Span> = Vec.new()
+    actual.push(stale)
+    spans.push(stale)
+    lex_line(mut lex, line, mut actual)
+    cover(line, actual)
+    let spent = syntax_lex_line_budgeted(mut bounded, line, mut spans, line.len())
+    assert spent <= line.len()
+    same_spans(actual, spans)
+    assert lex == bounded
+    let limit = (line.len() + 1) * SYNTAX_REGEX_NEXT_CAP
+    let cost = syntax_lex_line_budgeted(mut larger, line, mut spans, limit)
+    assert cost <= limit
+    cover(line, spans)
+    if spent == 0 {
+        same_spans(actual, spans)
+        assert lex == larger
+    }
+    if lex.language == .WebScript || lex.language == .Shell {
+        assert line.len() <= 1024
+        walk(mut stepped, line, spans)
+        assert stepped == larger
+    } else {
+        walk(mut stepped, line, actual)
+        assert stepped == lex
+    }
+}
+
+test "mixed atom streams agree under default and expanded line budgets" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let names = ["plain", "generic", "blood", "rs", "swift", "kt", "js", "ts", "jsx",
+        "tsx", "py", "bash", "json", "c", "sql", "yaml", "diff"]
+    for i in 0..39 {
+        let lex = start(names[i % names.len()])
+        random_line(mut lex, "")
+        assert lex.state() is .Normal
+        let n = 1 + r.below(5)
+        for j in 0..n {
+            random_line(mut lex, mixed(mut r, 14))
+            if r.below(4) == 0 { random_line(mut lex, "") }
+        }
+    }
+}
+
+priv fn sample_name(i: u64) -> str {
+    let names = [
+        "blood", "rust", "rs", "swift", "kt", "kts", "kotlin", "generic",
+        "js", "jsx", "ts", "tsx", "javascript", "typescript", "py", "python3",
+        "sh", "bash", "zsh", "json", "jsonc", "c", "cpp", "objective-c",
+        "sql", "postgresql", "yaml", "yml", "toml", "diff", "patch", "plain"
+    ]
+    names[i].clone()
+}
+
+test "reset reproduces a fresh scan after random dirty lines and alias padding" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for i in 0..32 {
+        let name = sample_name(i)
+        let padded = atoms(mut r, [" ", "\r", "\n", "\t", "\x0c"], 3)
+        for j in 0..name.len() {
+            let c = name.byte(j)
+            let b = if r.below(2) == 0 { c } else { std.text.ascii_upper(c) }
+            if b < 128 { padded.push_byte(b) }
+        }
+        padded.push(atoms(mut r, [" ", "\r", "\n", "\t", "\x0c"], 3))
+        assert lang_from_name(padded) == lang_from_name(name)
+        let lex = start(padded)
+        let n = 1 + r.below(5)
+        let out: Vec<Span> = Vec.new()
+        for j in 0..n { lex_line(mut lex, mixed(mut r, 14), mut out) }
+        reset_probe(mut lex, name)
+    }
+}
+
+test "raw UTF-8 cursors match aligned cursors and sampled token starts" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for i in 0..32 {
+        let name = sample_name(i)
+        let line = mixed(mut r, 16)
+        let lex = start(name)
+        for j in 0..5 {
+            let raw = r.below(line.len() + 5)
+            let aligned = std.num.min(raw, line.len())
+            while aligned < line.len() {
+                if line.is_char_boundary(aligned) { break }
+                aligned += 1
+            }
+            let other = lex
+            let run = next(mut lex, line, raw)
+            assert run == next(mut other, line, aligned)
+            assert lex == other
+            assert run.end <= line.len()
+            assert line.is_char_boundary(run.end)
+            if aligned >= line.len() {
+                assert run.end == line.len()
+                assert run.tone == .Plain
+            } else {
+                assert run.end > aligned
+            }
+        }
+        if lex.language == .Diff || lex.language == .WebScript || lex.language == .Shell {
+            continue
+        }
+        let spans = scan(name, line)
+        if spans.len() > 0 {
+            let s = spans[r.below(spans.len())]
+            jump(name, line, s.start, s.end, s.tone)
+        }
+    }
+    for n in [70u64, 1030] {
+        let pad = std.text.repeat(" ", n)
+        for name in ["js", "ts"] {
+            edited_script(name, "${pad}value /x/g", "${pad}a + b=/x/g", n + 6, .StringLit)
+            edited_script(name, "${pad}a + b=/x/g", "${pad}value /x/g", n + 6, .Operator)
+        }
+        let heads = ["value ", "x =   ", "/*x*/ ", "return", "x = ' "]
+        let options = ["# hi  ", "echo '", "((    ", "x <<Z ", "echo x"]
+        let cut = 6 + n
+        for i in 0..16 {
+            let tail = atoms(mut r, ["x", " + ", "1", "z ", "é"], 8)
+            let prefix = heads[r.below(heads.len())]
+            let field = "${prefix}${pad}/x/ $tail"
+            let before = "other ${pad}/x/ $tail"
+            let changed = cursor("js", before, cut)
+            let run = next(mut changed, field, cut)
+            if n == 70 { assert run == direct("js", field, cut) }
+            finish(mut changed, field, run.end)
+            invalidated("js", mut changed)
+            let j = r.below(options.len())
+            let old = "echo z${pad}y$tail"
+            let line = "${options[j]}${pad}y$tail"
+            let edited = if n == 70 {
+                shell_edit(old, line, cut)
+            } else {
+                seeded_edit("", old, line, cut)
+            }
+            if options[j] == "x <<Z " {
+                delimiter(edited, "Z")
+            } else if options[j] == "echo '" {
+                assert edited.state() is .QuoteSingle
+            } else {
+                assert edited.state() is .Normal
+            }
+        }
+        let shell = shell_edit("${pad}cat <<EOF x", "${pad}cat <<<FO x", n + 9)
+        assert shell == start("bash")
+    }
+}
+
+test "blank scans, regex probes and heredoc budgets agree with larger bounds" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let names = ["rs", "blood", "py", "c", "yaml", "sql", "diff"]
+    for i in 0..30 {
+        let lex = start(names[i % names.len()])
+        let count = 1 + r.below(5)
+        for j in 0..count {
+            let line = mixed(mut r, 12)
+            let other = lex
+            let cap = r.below(line.len() + 1)
+            let out: Vec<Span> = Vec.new()
+            let spent = syntax_lex_line_budgeted(mut other, line, mut out, cap)
+            assert spent <= cap
+            same_spans(out, checked(mut lex, line))
+            assert lex == other
+        }
+        let blanks = atoms(mut r, [" ", "\t", " ", "#", "c", "    "], 32)
+        let pos = r.below(blanks.len() + 1)
+        let last: u64 = 0
+        for j in 0..pos {
+            if blanks.byte(j) == ' ' || blanks.byte(j) == '\t' { continue }
+            last = j + 1
+        }
+        let (ok, steps) = syntax_line_prefix_space_counted(blanks, pos)
+        assert ok == (last == 0)
+        let want = if last == 0 { pos } else { pos - last + 1 }
+        assert steps == want
+        assert steps <= pos
+        let left = mixed(mut r, 12)
+        let js = "$left/x/"
+        let (start_probe, free) = probe_at(js, 0, 0)
+        assert start_probe is .Allow
+        assert free == 0
+        let (a, cost) = probe_at(js, left.len(), left.len())
+        let (b, more) = probe_at(js, left.len(), left.len() + 1024)
+        assert a == b
+        assert cost == left.len()
+        assert more == cost
+        let c1 = r.below(left.len() + 1)
+        let c2 = c1 + r.below(left.len() + 1 - c1)
+        let (small, used) = probe_at(js, left.len(), c1)
+        let (large, total) = probe_at(js, left.len(), c2)
+        assert used <= c1
+        assert total <= c2
+        if c2 < left.len() {
+            if !(small is .Unknown) { assert small == large }
+        }
+        let key = atoms(mut r, [" ", "'E'", "O", "F", "#", "\\", r"$'\x41'", "\"", "-"], 12)
+        let line = "<<$key"
+        let cap = r.below(line.len() + 1)
+        compare_delimiter_budgets(line, 0, cap)
+        compare_delimiter_budgets(line, r.below(line.len() + 1), cap)
+        let shell = start("sh")
+        let out: Vec<Span> = Vec.new()
+        let spent = syntax_lex_line_budgeted(mut shell, line, mut out, cap)
+        assert spent <= cap
+        cover(line, out)
+        spend("sh", line)
+    }
+}

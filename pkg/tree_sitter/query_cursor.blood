@@ -1,0 +1,529 @@
+/// Lazy Tree-sitter query execution engine (`QueryCursor`) types and public API.
+/// Internal navigation, capture-pool, and state-scheduler code lives in `query_cursor/`;
+/// zero-dependency predicate evaluation lives in `predicates.blood`.
+/// Pure Blood: `deps: []`, zero `unsafe`.
+namespace tree_sitter
+
+priv const QC_NONE: u32 = std.u32.MAX
+priv const QC_NONE_U64: u64 = std.u64.MAX
+priv const QC_POINT_MAX: Point = Point { row: std.u32.MAX, col: std.u32.MAX }
+priv const QC_MAX_STATES: u64 = 1_048_576
+
+priv const QC_RES_NAMED: u8 = 1
+priv const QC_RES_MISSING: u8 = 2
+priv const QC_RES_EXTRA: u8 = 4
+priv const QC_RES_ERROR: u8 = 8
+
+/// Resolved, copyable handle to one visible CST node occurrence (analogous to C `TSNode`).
+/// Valid while `tree` is not cleared or compacted (`parse_incremental_from` preserves frozen ids).
+@derive(Copy)
+pub struct QueryNode {
+    pub id: u32,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_point: Point,
+    pub end_point: Point,
+    pub symbol: u16,
+    pub alias_symbol: u16,
+    pub flags: u16,
+    priv resolved_flags: u8,
+    priv _pad: u8,
+}
+
+/// Return whether `n` is a named visible node (after applying any parent-assigned alias).
+@inline(always)
+pub fn QueryNode.is_named(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_NAMED) != 0
+}
+
+/// Return whether `n` is a synthetic `MISSING` node.
+@inline(always)
+pub fn QueryNode.is_missing(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_MISSING) != 0
+}
+
+/// Return whether `n` is an extra node (such as whitespace or a comment).
+@inline(always)
+pub fn QueryNode.is_extra(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_EXTRA) != 0
+}
+
+/// Return whether `n` is an `ERROR` node.
+@inline(always)
+pub fn QueryNode.is_error(n: QueryNode) -> bool {
+    (n.resolved_flags & QC_RES_ERROR) != 0
+}
+
+/// Return `n.alias_symbol` when aliased, or `n.symbol` otherwise (matches `ts_node_symbol`
+/// prior to `public_symbol` canonicalization).
+@inline(always)
+pub fn QueryNode.kind_symbol(n: QueryNode) -> u16 {
+    if n.alias_symbol != 0 { n.alias_symbol } else { n.symbol }
+}
+
+/// One captured node within a `QueryMatch`.
+@derive(Copy)
+pub struct QueryCapture {
+    pub node: QueryNode,
+    pub capture: CaptureId,
+}
+
+/// One completed (or definite in-progress) match returned by `query_cursor_next_match` or
+/// wrapped inside `QueryCaptureHit`. Read its captures with `query_cursor_captures(c, m)`.
+@derive(Copy, Eq)
+pub struct QueryMatch {
+    pub id: u32,
+    pub pattern: PatternId,
+    priv cap_start: u32,
+    pub capture_count: u16,
+}
+
+/// One capture returned in document order by `query_cursor_next_capture`.
+@derive(Copy, Eq)
+pub struct QueryCaptureHit {
+    pub info: QueryMatch,
+    pub capture_index: u16,
+}
+
+/// Byte + point half-open range (`[start, end)`).
+@derive(Copy)
+priv struct QcRange {
+    priv start_byte: u32,
+    priv end_byte: u32,
+    priv start_point: Point,
+    priv end_point: Point,
+}
+
+/// One frame on the embedded `TreeCursor` stack (mirrors `TreeCursorEntry` in `tree_cursor.h`).
+@derive(Copy)
+priv struct QcCursorEntry {
+    priv node_id: u32,
+    priv child_index: u32 = 0,
+    priv sibling_count: u32 = 1,
+    priv structural_child_index: u32 = 0,
+    priv parent_children_start: u64 = 0,
+    priv parent_prod_id: u16 = 0,
+    priv alias_symbol: u16 = 0,
+    priv start_byte: u32,
+    priv start_point: Point,
+    priv is_visible: bool = true,
+    priv is_extra: bool,
+}
+
+@derive(Copy, Eq)
+priv enum QcStep {
+    None,
+    Hidden,
+    Visible,
+}
+
+/// Result of `qc_current_status` (mirrors `ts_tree_cursor_current_status`).
+@derive(Copy)
+priv struct QcStatus {
+    priv field_id: u16,
+    priv supertype_len: u8,
+    priv has_later_siblings: bool,
+    priv has_later_named_siblings: bool,
+    priv can_have_later_same_field: bool,
+    priv supertypes: [u16; 8],
+}
+
+/// Work item for iterative `!field` checks across hidden wrapper nodes.
+@derive(Copy)
+priv struct QcFieldWork {
+    priv node_id: u32,
+    priv inherited_field: u16,
+}
+
+/// Fixed 4-element chunk inside the capture list freelist pool (168 bytes; indexed in place).
+priv struct CapChunk {
+    priv items: [QueryCapture; 4],
+    priv len: u8,
+    priv next: u32,
+}
+
+/// Header for one live capture list (indexed by `QueryState.capture_list_id`).
+/// `(read_chunk, read_base)` caches the chunk starting at 4-aligned index `read_base` for the
+/// monotonic `consumed_capture_count` cursor (`O(1)` sequential access; `read_chunk == QC_NONE`
+/// only when empty or when `read_base == len` at a chunk boundary). `gen` is bumped on every
+/// acquire and clear/release/steal so `QueryCursor`'s `out_captures` cache never sees stale data.
+@derive(Copy)
+priv struct CapList {
+    priv head: u32 = QC_NONE,
+    priv tail: u32 = QC_NONE,
+    priv len: u32 = 0,
+    priv read_chunk: u32 = QC_NONE,
+    priv read_base: u32 = 0,
+    priv gen: u64,
+}
+
+/// Reusable, `match_limit`-bounded pool of capture lists (mirrors `CaptureListPool`).
+priv struct CapPool {
+    priv chunks: Vec<CapChunk>,
+    priv chunk_free: u32,
+    priv lists: Vec<CapList>,
+    priv list_free: Vec<u32>,
+    priv live_lists: u32,
+    priv max_lists: u32,
+    priv next_list_gen: u64,
+}
+
+/// In-progress or finished NFA match state (mirrors `QueryState` in `query.c`).
+@derive(Copy)
+priv struct QueryState {
+    priv id: u32,
+    priv capture_list_id: u32,
+    priv heap_insert_order: u64,
+    priv start_depth: u32,
+    priv step_index: u32,
+    priv pattern_index: u16,
+    priv consumed_capture_count: u16,
+    priv flags: u8, // bit 0: seeking_immediate, bit 1: has_in_progress_alts, bit 2: dead, bit 3: needs_parent, bit 4: skipped_quantifier
+    priv _pad: u8,
+    priv _pad2: u16,
+}
+
+priv const QS_SEEKING_IMM: u8 = 1
+priv const QS_HAS_ALTS: u8 = 2
+priv const QS_DEAD: u8 = 4
+priv const QS_NEEDS_PARENT: u8 = 8
+priv const QS_SKIPPED_QUANT: u8 = 16
+
+/// Reusable stateful cursor executing compiled `Query` objects against `Tree`s.
+/// Holds no borrowed references; callers must pass the same `(q, tree, lang)` throughout an
+/// `exec`..exhaustion run without clearing or compacting `tree`.
+pub struct QueryCursor {
+    priv stack: Vec<QcCursorEntry>,
+    priv root_alias_symbol: u16,
+    priv states: Vec<QueryState>,
+    priv finished_states: Vec<QueryState>,
+    priv finished_heap_size: u32,
+    priv pool: CapPool,
+    priv out_captures: Vec<QueryCapture>,
+    priv out_list_id: u32,
+    priv out_list_gen: u64,
+    priv out_tail_chunk: u32,
+    priv out_tail_off: u32,
+    priv named_work: Vec<u32>,
+    priv field_work: Vec<QcFieldWork>,
+    priv exp_ht_keys: Vec<u64>,
+    priv exp_ht_gen: Vec<u32>,
+    priv exp_gen: u32,
+    priv exp_count: u32,
+    priv depth: u32,
+    priv max_start_depth: u32,
+    priv included_range: QcRange,
+    priv containing_range: QcRange,
+    priv next_state_id: u32,
+    priv next_finished_id: u64,
+    priv on_visible_node: bool,
+    priv ascending: bool,
+    priv halted: bool,
+    priv did_exceed_match_limit: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Public `QueryCursor` API
+// -----------------------------------------------------------------------------
+
+/// Allocate a new reusable `QueryCursor` with unbounded range, depth, and match limit.
+pub fn query_cursor_new() -> QueryCursor {
+    QueryCursor {
+        stack: Vec.with_capacity<QcCursorEntry>(32),
+        root_alias_symbol: 0,
+        states: Vec.with_capacity<QueryState>(16),
+        finished_states: Vec.with_capacity<QueryState>(16),
+        finished_heap_size: 0,
+        pool: qc_pool_new(),
+        out_captures: Vec.with_capacity<QueryCapture>(16),
+        out_list_id: QC_NONE,
+        out_list_gen: 0,
+        out_tail_chunk: QC_NONE,
+        out_tail_off: 0,
+        named_work: Vec.with_capacity<u32>(16),
+        field_work: Vec.with_capacity<QcFieldWork>(16),
+        exp_ht_keys: Vec.new<u64>(),
+        exp_ht_gen: Vec.new<u32>(),
+        exp_gen: 0,
+        exp_count: 0,
+        depth: 0,
+        max_start_depth: std.u32.MAX,
+        included_range: qc_full_range(),
+        containing_range: qc_full_range(),
+        next_state_id: 0,
+        next_finished_id: 0,
+        on_visible_node: true,
+        ascending: false,
+        halted: true,
+        did_exceed_match_limit: false,
+    }
+}
+
+/// Reset internal cursor state while keeping allocated `Vec` capacities and range/depth/limit config.
+priv fn qc_reset_common(mut c: QueryCursor) {
+    c.stack.clear()
+    c.states.clear()
+    c.finished_states.clear()
+    c.finished_heap_size = 0
+    qc_pool_reset(mut c.pool)
+    c.out_captures.clear()
+    qc_invalidate_out(mut c)
+    c.next_state_id = 0
+    c.next_finished_id = 0
+    c.depth = 0
+    c.on_visible_node = true
+    c.ascending = false
+    c.root_alias_symbol = 0
+    c.halted = false
+    c.did_exceed_match_limit = false
+}
+
+/// Begin iterating matches rooted at `root_id` (`.None` selects `tree`'s root; assumed at tree
+/// root offset `0`, so use `query_cursor_exec_at` for a non-root `QueryNode` to keep coordinates
+/// absolute). Passing `.Some(NODE_NONE)` or an out-of-range id halts the cursor.
+pub fn query_cursor_exec(mut c: QueryCursor, tree: Tree, root_id: Option<u32> = .None) {
+    qc_reset_common(mut c)
+    let id = root_id ?? tree.root
+    if id == NODE_NONE || id.to_u64() >= tree.nodes.len() {
+        c.halted = true
+        return
+    }
+    let rn = tree.nodes[id.to_u64()]
+    let start_pt = if (rn.flags & FLAG_HAS_NEWLINE) == 0 {
+        Point { row: 0, col: rn.pad_bytes }
+    } else {
+        let pe = node_point_extent(tree, rn)
+        Point { row: pe.pad_row, col: pe.pad_col }
+    }
+    c.stack.push(QcCursorEntry {
+        node_id: id,
+        start_byte: rn.pad_bytes,
+        start_point: start_pt,
+        is_extra: (rn.flags & FLAG_EXTRA) != 0,
+    })
+}
+
+/// Begin iterating matches rooted at `node`, preserving its absolute byte/point position and alias.
+pub fn query_cursor_exec_at(mut c: QueryCursor, tree: Tree, node: QueryNode) {
+    qc_reset_common(mut c)
+    if node.id == NODE_NONE || node.id.to_u64() >= tree.nodes.len() {
+        c.halted = true
+        return
+    }
+    let is_extra = (tree.nodes[node.id.to_u64()].flags & FLAG_EXTRA) != 0
+    c.root_alias_symbol = if is_extra { 0 } else { node.alias_symbol }
+    c.stack.push(QcCursorEntry {
+        node_id: node.id,
+        start_byte: node.start_byte,
+        start_point: node.start_point,
+        is_extra: is_extra,
+    })
+}
+
+priv fn set_byte_range(mut r: QcRange, start: u32, end: u32) -> bool {
+    let eff_end = if end == 0 { std.u32.MAX } else { end }
+    if start > eff_end {
+        return false
+    }
+    r.start_byte = start
+    r.end_byte = eff_end
+    true
+}
+
+priv fn set_point_range(mut r: QcRange, start: Point, end: Point) -> bool {
+    let eff_end = if end.row == 0 && end.col == 0 { QC_POINT_MAX } else { end }
+    if qc_point_gt(start, eff_end) {
+        return false
+    }
+    r.start_point = start
+    r.end_point = eff_end
+    true
+}
+
+/// Restrict returned matches/captures to intersect `[start, end)`. Passing `end == 0` removes
+/// the upper bound (`std.u32.MAX`). Returns `false` if `start > end`.
+pub fn query_cursor_set_byte_range(mut c: QueryCursor, start: u32, end: u32) -> bool {
+    set_byte_range(mut c.included_range, start, end)
+}
+
+/// Restrict returned matches/captures to intersect `[start, end)`. Passing `end == (0, 0)` removes
+/// the upper bound. Returns `false` if `start > end`.
+pub fn query_cursor_set_point_range(mut c: QueryCursor, start: Point, end: Point) -> bool {
+    set_point_range(mut c.included_range, start, end)
+}
+
+/// Restrict matching nodes to lie completely within `[start, end)`. Passing `end == 0` unbounds.
+pub fn query_cursor_set_containing_byte_range(mut c: QueryCursor, start: u32, end: u32) -> bool {
+    set_byte_range(mut c.containing_range, start, end)
+}
+
+/// Restrict matching nodes to lie completely within `[start, end)`. Passing `end == (0, 0)` unbounds.
+pub fn query_cursor_set_containing_point_range(mut c: QueryCursor, start: Point, end: Point) -> bool {
+    set_point_range(mut c.containing_range, start, end)
+}
+
+/// Set the maximum number of simultaneous in-progress/pending capture lists tracked by `c`.
+/// When finite, total in-progress states added or copied without captures are also capped at `limit * 64 + 64` (clamped to
+/// `1_048_576`) to prevent unbounded memory growth on uncaptured branching queries.
+pub fn query_cursor_set_match_limit(mut c: QueryCursor, limit: u32) {
+    c.pool.max_lists = limit
+}
+
+/// Return the active match limit for `c`.
+@inline(always)
+pub fn query_cursor_match_limit(c: QueryCursor) -> u32 {
+    c.pool.max_lists
+}
+
+/// Return whether `c` evicted an in-progress match due to `match_limit` during the latest run.
+@inline(always)
+pub fn query_cursor_did_exceed_match_limit(c: QueryCursor) -> bool {
+    c.did_exceed_match_limit
+}
+
+/// Cap the visible depth at which new patterns may begin (`Some(0)` matches only at the root).
+pub fn query_cursor_set_max_start_depth(mut c: QueryCursor, depth: Option<u32>) {
+    c.max_start_depth = depth ?? std.u32.MAX
+}
+
+/// Return the borrowed capture slice for `m`, valid until the next `next_match`, `next_capture`,
+/// or `exec` call on `c`.
+pub fn query_cursor_captures(c: QueryCursor, m: QueryMatch) -> [QueryCapture] from { c } {
+    let cnt = m.capture_count.to_u64()
+    let s = m.cap_start.to_u64()
+    let len = c.out_captures.len()
+    if cnt == 0 || s > len || cnt > len - s {
+        return c.out_captures[0..0]
+    }
+    c.out_captures[s..s + cnt]
+}
+
+/// Remove a pending or in-progress match with `match_id` so none of its remaining captures yield.
+pub fn query_cursor_remove_match(mut c: QueryCursor, match_id: u32) {
+    if match_id == QC_NONE {
+        return
+    }
+    if c.finished_heap_size > 0 {
+        qc_heapify_finished(mut c)
+    }
+    for i in 0..c.finished_states.len() {
+        if c.finished_states[i].id == match_id {
+            drop_finished_at(mut c, i)
+            return
+        }
+    }
+    for j in 0..c.states.len() {
+        if c.states[j].id == match_id {
+            drop_state(mut c, j)
+            return
+        }
+    }
+}
+
+@inline(always)
+priv fn materialize_match(mut c: QueryCursor, st: QueryState) -> QueryMatch {
+    let id = if st.id == QC_NONE { qc_alloc_state_id(mut c) } else { st.id }
+    let (cap_start, cap_count) = qc_materialize_for(mut c, st.capture_list_id)
+    QueryMatch {
+        id: id,
+        pattern: PatternId.from_u16(st.pattern_index),
+        cap_start: cap_start,
+        capture_count: cap_count,
+    }
+}
+
+/// Return the next completed match in FIFO discovery order (matches `ts_query_cursor_next_match`).
+/// Each match retains at most `65,535` captures (`std.u16.MAX`).
+pub fn query_cursor_next_match(mut c: QueryCursor, q: Query, tree: Tree, lang: Language) -> Option<QueryMatch> {
+    if c.finished_states.len() == 0 && !qc_advance(mut c, q, tree, lang, false) {
+        return .None
+    }
+    let best_idx: u64 = 0
+    if c.finished_heap_size > 0 {
+        qc_heapify_finished(mut c)
+        for i in 1..c.finished_states.len() {
+            if c.finished_states[i].heap_insert_order < c.finished_states[best_idx].heap_insert_order {
+                best_idx = i
+            }
+        }
+    }
+    let info = materialize_match(mut c, c.finished_states[best_idx])
+    drop_finished_at(mut c, best_idx)
+    qc_invalidate_out(mut c)
+    .Some(info)
+}
+
+/// Return the next capture ordered by `(start_byte, pattern_index, discovery_order)`
+/// (matches `ts_query_cursor_next_capture`).
+/// Each match retains at most `65,535` captures (`std.u16.MAX`). Zero-width captures whose end
+/// lies at `included_range.start` (including `0..0` under the default range) are skipped, matching
+/// `query.c:3642-3645` and `4794-4802` (while `query_cursor_next_match` retains them).
+pub fn query_cursor_next_capture(mut c: QueryCursor, q: Query, tree: Tree, lang: Language) -> Option<QueryCaptureHit> {
+    loop {
+        qc_heapify_finished(mut c)
+        let (found_unf, unf_idx, unf_byte, unf_pat, unf_def) = qc_first_in_progress_capture(mut c, q, true)
+
+        let have_fin = false
+        let fin_byte = unf_byte
+        let fin_pat = unf_pat
+        while c.finished_states.len() > 0 {
+            let st = c.finished_states[0]
+            let clen = qc_pool_len(c.pool, st.capture_list_id)
+            if st.consumed_capture_count.to_u32() >= clen {
+                drop_finished_at(mut c, 0)
+                continue
+            }
+            let node = qc_pool_get(c.pool, st.capture_list_id, st.consumed_capture_count.to_u32()).node
+            let precedes = node.end_byte <= c.included_range.start_byte
+                || qc_point_lte(node.end_point, c.included_range.start_point)
+            let follows = node.start_byte >= c.included_range.end_byte
+                || qc_point_gte(node.start_point, c.included_range.end_point)
+            if precedes || follows {
+                advance_consumed_capture(mut c.finished_states, mut c.pool, 0)
+                qc_sift_down(mut c.finished_states, 0, c.pool)
+                continue
+            }
+            let sb = node.start_byte
+            let pi = st.pattern_index.to_u32()
+            if sb < fin_byte || (sb == fin_byte && pi < fin_pat) {
+                have_fin = true
+            }
+            break
+        }
+
+        if have_fin {
+            let st = c.finished_states[0]
+            let info = materialize_match(mut c, st)
+            c.finished_states[0].id = info.id
+            advance_consumed_capture(mut c.finished_states, mut c.pool, 0)
+            qc_sift_down(mut c.finished_states, 0, c.pool)
+            return .Some(QueryCaptureHit { info: info, capture_index: st.consumed_capture_count })
+        }
+
+        if unf_def && found_unf {
+            let st = c.states[unf_idx]
+            let node = qc_pool_get(c.pool, st.capture_list_id, st.consumed_capture_count.to_u32()).node
+            if node.start_byte >= c.included_range.end_byte
+                || qc_point_gte(node.start_point, c.included_range.end_point)
+            {
+                advance_consumed_capture(mut c.states, mut c.pool, unf_idx)
+                continue
+            }
+            let info = materialize_match(mut c, st)
+            c.states[unf_idx].id = info.id
+            advance_consumed_capture(mut c.states, mut c.pool, unf_idx)
+            return .Some(QueryCaptureHit { info: info, capture_index: st.consumed_capture_count })
+        }
+
+        if qc_pool_is_empty(c.pool) && found_unf {
+            // Flag the eviction so callers are never silently missing matches (note: pinned C
+            // `tree-sitter @ dd909459` `query.c:4858-4870` omits this assignment).
+            c.did_exceed_match_limit = true
+            drop_state(mut c, unf_idx)
+        }
+
+        if !qc_advance(mut c, q, tree, lang, true) && c.finished_states.len() == 0 {
+            return .None
+        }
+    }
+}

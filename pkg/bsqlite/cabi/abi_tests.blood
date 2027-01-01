@@ -1,0 +1,101 @@
+namespace bsqlite.cabi.tests
+
+test "exported ABI constants match bsqlite and wrappers run a full query" {
+    assert bsqlite.cabi.ABI_READER == bsqlite.ABI_READER
+    assert bsqlite.cabi.ABI_WRITER == bsqlite.ABI_WRITER
+    assert bsqlite.cabi.ABI_INTEGER == bsqlite.ABI_INTEGER
+    assert bsqlite.cabi.ABI_FLOAT == bsqlite.ABI_FLOAT
+    assert bsqlite.cabi.ABI_TEXT == bsqlite.ABI_TEXT
+    assert bsqlite.cabi.ABI_BLOB == bsqlite.ABI_BLOB
+    assert bsqlite.cabi.ABI_NULL == bsqlite.ABI_NULL
+    assert bsqlite.cabi.ABI_TRAP == bsqlite.ABI_TRAP
+    assert bsqlite.cabi.ABI_OK == bsqlite.ABI_OK
+    assert bsqlite.cabi.ABI_ROW == bsqlite.ABI_ROW
+    assert bsqlite.cabi.ABI_DONE == bsqlite.ABI_DONE
+    assert bsqlite.cabi.ABI_SQL == bsqlite.ABI_SQL
+    assert bsqlite.cabi.ABI_BUSY == bsqlite.ABI_BUSY
+    assert bsqlite.cabi.ABI_FILE_BUSY == bsqlite.ABI_FILE_BUSY
+    assert bsqlite.cabi.ABI_IO == bsqlite.ABI_IO
+    assert bsqlite.cabi.ABI_CORRUPT == bsqlite.ABI_CORRUPT
+    assert bsqlite.cabi.ABI_NOTFOUND == bsqlite.ABI_NOTFOUND
+    assert bsqlite.cabi.ABI_FULL == bsqlite.ABI_FULL
+    assert bsqlite.cabi.ABI_LIMIT == bsqlite.ABI_LIMIT
+    assert bsqlite.cabi.ABI_CONSTRAINT == bsqlite.ABI_CONSTRAINT
+    assert bsqlite.cabi.ABI_MISMATCH == bsqlite.ABI_MISMATCH
+    assert bsqlite.cabi.ABI_MISUSE == bsqlite.ABI_MISUSE
+    assert bsqlite.cabi.ABI_RANGE == bsqlite.ABI_RANGE
+    assert bsqlite.cabi.ABI_NOTADB == bsqlite.ABI_NOTADB
+    assert bsqlite.cabi.ABI_UNSUPPORTED == bsqlite.ABI_UNSUPPORTED
+    assert bsqlite.cabi.ABI_TX == bsqlite.ABI_TX
+    assert bsqlite.cabi.ABI_AMBIGUOUS == bsqlite.ABI_AMBIGUOUS
+    assert bsqlite.cabi.ABI_OVERFLOW == bsqlite.ABI_OVERFLOW
+    assert bsqlite.cabi.ABI_TRUNCATED == bsqlite.ABI_TRUNCATED
+    assert bsqlite.cabi.ABI_PIPE == bsqlite.ABI_PIPE
+    assert bsqlite.cabi.c_bs_abi_version() == 1
+
+    let db: u64 = 0
+    assert bsqlite.cabi.c_bs_open(b":memory:", bsqlite.cabi.ABI_WRITER, mut db) == bsqlite.cabi.ABI_OK && db != 0
+    defer { let _ = bsqlite.cabi.c_bs_close(db) }
+
+    assert bsqlite.cabi.c_bs_exec(db, b"CREATE TABLE t(x INT); INSERT INTO t VALUES (42);") == bsqlite.cabi.ABI_OK
+    let st: u64 = 0
+    assert bsqlite.cabi.c_bs_prepare(db, b"SELECT x FROM t", mut st) == bsqlite.cabi.ABI_OK && st != 0
+    assert bsqlite.cabi.c_bs_step(st) == bsqlite.cabi.ABI_ROW
+    let v: i64 = 0
+    assert bsqlite.cabi.c_bs_column_int64(st, 0, mut v) == bsqlite.cabi.ABI_OK && v == 42
+    assert bsqlite.cabi.c_bs_step(st) == bsqlite.cabi.ABI_DONE
+    assert bsqlite.cabi.c_bs_finalize(st) == bsqlite.cabi.ABI_OK
+}
+
+test "cabi native open entry points seed random and c_bs_set_random_seed reseeds" {
+    let seed: [u8; 32] = [0x3cu8; 32]
+    let short_seed: [u8; 31] = [0x3cu8; 31]
+    assert bsqlite.cabi.c_bs_set_random_seed(0u64, seed) == bsqlite.cabi.ABI_MISUSE
+
+    // c_bs_open
+    let db1: u64 = 0
+    assert bsqlite.cabi.c_bs_open(b":memory:", bsqlite.cabi.ABI_WRITER, mut db1) == bsqlite.cabi.ABI_OK
+    assert db1 != 0
+    defer { let _ = bsqlite.cabi.c_bs_close(db1) }
+    assert bsqlite.cabi.c_bs_exec(db1, b"CREATE TABLE t(id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))), v INT);") == bsqlite.cabi.ABI_OK
+    if !(std.os.target() is .Wasm) {
+        assert bsqlite.cabi.c_bs_exec(db1, b"INSERT INTO t(v) VALUES (1), (2);") == bsqlite.cabi.ABI_OK
+    } else {
+        assert bsqlite.cabi.c_bs_exec(db1, b"INSERT INTO t(v) VALUES (1);") == bsqlite.cabi.ABI_MISUSE
+    }
+    assert bsqlite.cabi.c_bs_set_random_seed(db1, b"") == bsqlite.cabi.ABI_MISUSE
+    assert bsqlite.cabi.c_bs_set_random_seed(db1, short_seed) == bsqlite.cabi.ABI_MISUSE
+    assert bsqlite.cabi.c_bs_set_random_seed(db1, seed) == bsqlite.cabi.ABI_OK
+    let st1: u64 = 0
+    assert bsqlite.cabi.c_bs_prepare(db1, b"SELECT random()", mut st1) == bsqlite.cabi.ABI_OK
+    assert bsqlite.cabi.c_bs_step(st1) == bsqlite.cabi.ABI_ROW
+    let v1: i64 = 0
+    assert bsqlite.cabi.c_bs_column_int64(st1, 0, mut v1) == bsqlite.cabi.ABI_OK
+    assert bsqlite.cabi.c_bs_finalize(st1) == bsqlite.cabi.ABI_OK
+
+    // c_bs_open_image (empty image)
+    let db2: u64 = 0
+    assert bsqlite.cabi.c_bs_open_image(b"", bsqlite.cabi.ABI_WRITER, mut db2) == bsqlite.cabi.ABI_OK
+    defer { let _ = bsqlite.cabi.c_bs_close(db2) }
+    if !(std.os.target() is .Wasm) {
+        assert bsqlite.cabi.c_bs_exec(db2, b"SELECT randomblob(32);") == bsqlite.cabi.ABI_OK
+    }
+    assert bsqlite.cabi.c_bs_set_random_seed(db2, seed) == bsqlite.cabi.ABI_OK
+    let st2: u64 = 0
+    assert bsqlite.cabi.c_bs_prepare(db2, b"SELECT random()", mut st2) == bsqlite.cabi.ABI_OK
+    assert bsqlite.cabi.c_bs_step(st2) == bsqlite.cabi.ABI_ROW
+    let v2: i64 = 0
+    assert bsqlite.cabi.c_bs_column_int64(st2, 0, mut v2) == bsqlite.cabi.ABI_OK
+    assert bsqlite.cabi.c_bs_finalize(st2) == bsqlite.cabi.ABI_OK
+    assert v1 == v2
+
+    // c_bs_open_v2 read-only :memory: (BSQLITE_OPEN_READONLY | BSQLITE_OPEN_MEMORY = 1 | 0x80)
+    let db3: u64 = 0
+    let err_buf: [u8; 128] = [0u8; 128]
+    let err_len: u64 = 0
+    assert bsqlite.cabi.c_bs_open_v2(b":memory:", 0x81u32, mut db3, mut err_buf, mut err_len) == bsqlite.cabi.ABI_OK
+    defer { let _ = bsqlite.cabi.c_bs_close(db3) }
+    if !(std.os.target() is .Wasm) {
+        assert bsqlite.cabi.c_bs_exec(db3, b"SELECT random();") == bsqlite.cabi.ABI_OK
+    }
+}

@@ -1,0 +1,465 @@
+namespace ffv1
+
+priv const BLOCK: Size = Size { width: 16, height: 16 }
+
+priv fn check_standard(q: Quant) needs { std.test.Asserts } {
+    assert q.contexts == 666
+    assert q.values.len() == 1280
+    assert q.values[0] == 0
+    assert q.values[1] == 1
+    assert q.values[2] == 2
+    assert q.values[4] == 2
+    assert q.values[5] == 3
+    assert q.values[127] == 5
+    assert q.values[128] == -5
+    assert q.values[255] == -1
+    assert q.values[383] == 55
+    assert q.values[639] == 605
+    assert q.values[640] == -605
+    assert q.values[895] == 0
+    assert q.values[1025] == 0
+}
+
+test "reference gradients mirror signed bins and match the encoder table" {
+    assert FFMPEG_REFERENCE_CONFIG.len() == 42
+    let decoder = Decoder.new(BLOCK, FFMPEG_REFERENCE_CONFIG)?
+    let black = Vec.zeroed_u8(384)
+    assert decoder.decode(encode(BLOCK, black)?)? == black
+    let cfg = parse_config(FFMPEG_REFERENCE_CONFIG)?
+    assert cfg.tables.len() == 2
+    let q = encoder_quant()
+    check_standard(q)
+    check_standard(cfg.tables[0])
+    assert cfg.tables[0].values == q.values
+    let .Some(other) = cfg.tables.get_view(1) else { fail Error.Malformed }
+    assert other.contexts == 7563
+    assert other.values.len() == 1280
+    assert other.values[1] == 1
+    assert other.values[513] == 121
+    assert other.values[516] == 242
+    assert other.values[640] == -242
+    assert other.values[767] == -121
+}
+
+test "default configuration pins one table and its parity" {
+    let data = configuration()
+    assert data.len() == 26
+    assert parity(data) == 0
+    let cfg = parse_config(data)?
+    assert cfg.cols == 2
+    assert cfg.rows == 2
+    assert cfg.crc
+    assert cfg.intra_only
+    assert cfg.tables.len() == 1
+    check_standard(cfg.tables[0])
+    assert cfg.tables[0].values == encoder_quant().values
+}
+
+test "configuration distinguishes parity, version, reserved coder and run errors" {
+    let data = configuration()
+    data[25] ^= 1
+    assert (try parse_config(data.view_of()[..4])) is .Err(.Truncated)
+    assert (try parse_config(data)) is .Err(.ChecksumMismatch)
+    assert (try parse_config(data.view_of()[..5])) is .Err(.Truncated)
+    assert (try parse_config([])) is .Err(.Truncated)
+    for version in [2i32, 4] {
+        assert (try layout(Fields { version })) is .Err(.Unsupported)
+    }
+    for f in [
+        Fields { first: [129, 128, 128, 128, 128] },
+        Fields { first: [127, 128, 128, 128, 128], run_extra: 1 },
+    ] {
+        let over = header_record(f)
+        assert parity(over) == 0
+        assert (try parse_config(over)) is .Err(.Malformed)
+    }
+    let later = std.enc.hex_decode_vec("5640c54dff8312879c8497c3cf9094c9da275d70df90338e1f91")?
+    let cfg = parse_config(later)?
+    assert cfg.tables.len() == 1
+    check_standard(cfg.tables[0])
+    assert (try layout(Fields { micro: 3 })) is .Err(.Unsupported)
+    assert (try layout(Fields { coder: 3 })) is .Err(.Unsupported)
+}
+
+priv struct Fields {
+    priv version: i32 = 3
+    priv micro: i32 = 4
+    priv tables: i32 = 1
+    priv one: [u8; 256] = ONE_STATE
+    priv delta_at: u64 = 0
+    priv delta: i32 = 0
+    priv initial: Option<i32> = .None
+    priv first: [i32; 5] = [128; 5]
+    priv run_extra: i32 = 0
+    priv space: i32 = 0
+    priv bits: i32 = 8
+    priv coder: i32 = 1
+    priv chroma: u8 = 1
+    priv h: i32 = 0
+    priv v: i32 = 0
+    priv alpha: u8 = 0
+    priv cols: i32 = 1
+    priv rows: i32 = 1
+    priv ec: i32 = 1
+    priv intra: i32 = 1
+}
+
+priv fn close_record(move w: RangeWriter) -> Vec<u8> {
+    finish_range(mut w, .Configuration)
+    let sum = parity(w.bytes)
+    w.bytes.push_u32_be(sum)
+    w.bytes
+}
+
+/// Write raw fields, including combinations the public encoder will never emit.
+priv fn header_record(f: Fields) -> Vec<u8> {
+    let w = RangeWriter { bytes: [] }
+    let s: [u8; 32] = [128; 32]
+    for v in [f.version, f.micro, f.coder] {
+        write_symbol(mut w, mut s, .Unsigned, v)
+    }
+    if f.coder == 3 { return close_record(move w) }
+    if f.coder == 2 {
+        for i in 1..256 {
+            let delta = if i == f.delta_at { f.delta } else {
+                f.one[i].to_i32() - ONE_STATE[i].to_i32()
+            }
+            write_symbol(mut w, mut s, .Signed, delta)
+        }
+    }
+    write_symbol(mut w, mut s, .Unsigned, f.space)
+    if f.coder == 2 {
+        if f.space == 2 { return close_record(move w) }
+    }
+    write_symbol(mut w, mut s, .Unsigned, f.bits)
+    write_bit(mut w, mut s[0], f.chroma)
+    write_symbol(mut w, mut s, .Unsigned, f.h)
+    write_symbol(mut w, mut s, .Unsigned, f.v)
+    write_bit(mut w, mut s[0], f.alpha)
+    for v in [f.cols - 1, f.rows - 1, f.tables] {
+        write_symbol(mut w, mut s, .Unsigned, v)
+    }
+    for _ in 0..f.tables.to_u64() {
+        for i in 0..5 {
+            let bins: [u8; 32] = [128; 32]
+            let first = f.first[i]
+            write_symbol(mut w, mut bins, .Unsigned, first - 1)
+            if first < 128 {
+                let extra = if i == 0 { f.run_extra } else { 0 }
+                write_symbol(mut w, mut bins, .Unsigned, 127 - first + extra)
+            }
+        }
+    }
+    for _ in 0..f.tables.to_u64() {
+        if f.initial is .Some(seed) {
+            write_bit(mut w, mut s[0], 1)
+            for k in 0..32 {
+                let lane: [u8; 32] = [128; 32]
+                write_symbol(mut w, mut lane, .Signed, if k == 0 { seed - 128 } else { 0 })
+            }
+        } else {
+            write_bit(mut w, mut s[0], 0)
+        }
+    }
+    write_symbol(mut w, mut s, .Unsigned, f.ec)
+    write_symbol(mut w, mut s, .Unsigned, f.intra)
+    close_record(move w)
+}
+
+priv fn layout(f: Fields) -> PixelFormat fails { Error } {
+    parse_config(header_record(f))?.format
+}
+
+priv const TEST_LAYOUTS: [[PixelFormat; 10]; 4] = [
+    [
+        .Gray8, .Ya8p, .Yuv420p, .Yuva420p, .Yuv422p,
+        .Yuva422p, .Yuv444p, .Yuva444p, .Rgb8, .Rgba8,
+    ],
+    [
+        .Gray10le, .Ya10ple, .Yuv420p10le, .Yuva420p10le, .Yuv422p10le,
+        .Yuva422p10le, .Yuv444p10le, .Yuva444p10le, .Rgb10le, .Rgba10le,
+    ],
+    [
+        .Gray12le, .Ya12ple, .Yuv420p12le, .Yuva420p12le, .Yuv422p12le,
+        .Yuva422p12le, .Yuv444p12le, .Yuva444p12le, .Rgb12le, .Rgba12le,
+    ],
+    [
+        .Gray16le, .Ya16ple, .Yuv420p16le, .Yuva420p16le, .Yuv422p16le,
+        .Yuva422p16le, .Yuv444p16le, .Yuva444p16le, .Rgb16le, .Rgba16le,
+    ],
+]
+
+test "raw depth and sampling fields select packed layouts" {
+    for (bits, i) in [(0i32, 0u64), (8, 0), (10, 1), (12, 2), (16, 3)] {
+        let expected = TEST_LAYOUTS[i]
+        for j in 0..2 {
+            let alpha = j.to_u8()
+            for h in 0..5 {
+                for v in 0..5 {
+                    let f = Fields { bits, chroma: 0, h: h.to_i32(), v: v.to_i32(), alpha }
+                    assert layout(f)? == expected[j]
+                }
+            }
+            assert layout(Fields { bits, h: 1, v: 1, alpha })? == expected[2 + j]
+            assert layout(Fields { bits, h: 1, alpha })? == expected[4 + j]
+            assert layout(Fields { bits, alpha })? == expected[6 + j]
+            assert layout(Fields { space: 1, bits, alpha })? == expected[8 + j]
+        }
+    }
+}
+
+test "Rice accepts eight bits in both colorspaces and rejects wide samples" {
+    // RFC 9043 §4.2.3: avoid Rice above eight bits per raw sample.
+    assert layout(Fields { coder: 0, chroma: 0 })? == .Gray8
+    assert layout(Fields { coder: 0, space: 1 })? == .Rgb8
+    for bits in [10i32, 12, 16] {
+        let gray = Fields { coder: 0, bits, chroma: 0 }
+        let rgb = Fields { coder: 0, bits, space: 1 }
+        assert (try layout(gray)) is .Err(.Unsupported)
+        assert (try layout(rgb)) is .Err(.Unsupported)
+    }
+}
+
+test "unsupported shifts, depths, raster and flags fail during configuration" {
+    assert MAX_SLICES == 256
+    for f in [
+        Fields { chroma: 0, h: 5 },
+        Fields { chroma: 0, v: 5 },
+        Fields { v: 1 },
+        Fields { h: 2 },
+        Fields { h: 2, v: 2 },
+        Fields { space: 1, chroma: 0 },
+        Fields { space: 1, chroma: 0, bits: 16 },
+        Fields { space: 1, h: 1 },
+        Fields { space: 1, bits: 16, h: 1 },
+        Fields { cols: 257 },
+        Fields { rows: 257 },
+        Fields { space: 1, v: 1 },
+        Fields { space: 2 },
+        Fields { cols: 17, rows: 16 },
+        Fields { ec: 2 },
+        Fields { intra: 2 },
+    ] {
+        assert (try layout(f)) is .Err(.Unsupported)
+    }
+    for bits in [9i32, 11, 14, 17] {
+        assert (try layout(Fields { bits })) is .Err(.Unsupported)
+        assert (try layout(Fields { bits, space: 1 })) is .Err(.Unsupported)
+    }
+    assert parse_config(header_record(Fields { tables: 8 }))?.tables.len() == 8
+    for tables in [0i32, 9] {
+        assert (try layout(Fields { tables })) is .Err(.Malformed)
+    }
+    let wide = Size { width: 32, height: 16 }
+    let tall = Size { width: 16, height: 32 }
+    let across = header_record(Fields { cols: 17 })
+    let down = header_record(Fields { rows: 17 })
+    assert Decoder.new(wide, across)?.cols == 17
+    assert Decoder.new(tall, down)?.rows == 17
+    assert (try Decoder.new(tall, across)) is .Err(.Malformed)
+    assert (try Decoder.new(wide, down)) is .Err(.Malformed)
+    assert (try Decoder.new(wide, header_record(Fields { cols: 33 }))) is .Err(.Malformed)
+    assert Size { width: 18, height: 18 }.byte_len()? == 486
+    assert Size { width: 854, height: 480 }.byte_len()? == 614880
+    for s in [Size { width: 17, height: 16 }, Size { width: 16, height: 17 }] {
+        assert (try s.byte_len()) is .Err(.InvalidSize)
+    }
+}
+
+priv fn unpack(record: str) -> Config fails { std.Malformed, Error } {
+    parse_config(std.enc.hex_decode_vec(record)?)?
+}
+
+test "transition targets must fit a byte and reachable paths must avoid zero" {
+    assert MAX_BITS_PER_SLICE_BYTE == 177
+    for delta in [std.i32.MAX, -257] {
+        let f = Fields { coder: 2, delta_at: 128, delta }
+        assert (try layout(f)) is .Err(.Malformed)
+    }
+    // Unreachable state 1 has a default one-state target of zero.
+    for delta in [0i32, 1, 255, -1, 256] {
+        let f = Fields { coder: 2, delta_at: 1, delta }
+        let record = header_record(f)
+        if delta < 0 || delta > 255 {
+            assert (try parse_config(record)) is .Err(.Malformed)
+        } else {
+            let cfg = parse_config(record)?
+            assert cfg.max_bits_per_byte == 177
+            assert cfg.coder is .RangeCustom(tab) && tab[257] == delta.to_u8()
+        }
+    }
+    let one = ONE_STATE
+    one[128] = 0
+    assert (try layout(Fields { coder: 2, one })) is .Err(.Malformed)
+    // Reachable zero takes precedence over the following unsupported colorspace.
+    assert (try layout(Fields { coder: 2, one, space: 2 })) is .Err(.Malformed)
+    one[128] = 200
+    one[200] = 0
+    assert (try layout(Fields { coder: 2, one })) is .Err(.Malformed)
+}
+
+test "delta history spans tables but reset uses each table's own initial row" {
+    let cfg = unpack(
+        "5600309c71a02ac68d1a3468d1c03c67993264c99326993421fffffec986d29e"
+        .concat("fffffa26150214fea03897f90af2fc7964fb1b9ede6d1b")
+    )?
+    assert cfg.crc
+    assert !cfg.intra_only
+    assert cfg.max_bits_per_byte == 177
+    assert cfg.tables.len() == 2
+    let a: [u8; 64] = [128; 64]
+    a[0] = 8
+    a[31] = 200
+    a[32] = 248
+    a[63] = 40
+    let b: [u8; 64] = [128; 64]
+    b[0] = 19
+    b[15] = 241
+    b[32] = 200
+    b[47] = 12
+    assert std.bytes.eq(cfg.tables[0].initial, a)
+    assert std.bytes.eq(cfg.tables[1].initial, b)
+    let live: Vec<u8> = []
+    reset_states(mut live, cfg.tables[0])?
+    assert std.bytes.eq(live, a)
+    let mixed = unpack(
+        "5600309c71a02ac68d1a3468d1c03c67993264c993265a79dbff3c2417fe876f"
+        .concat("0ddd7ceef05411e172")
+    )?
+    assert mixed.tables[0].initial.is_empty()
+    assert std.bytes.eq(mixed.tables[1].initial, b)
+    reset_states(mut live, mixed.tables[0])?
+    assert live == Vec.filled(64, 128)
+}
+
+test "coded initial states extend the transition graph and its bit bound" {
+    let safe = safe_states(TRANSITION)
+    for i in 0..256 {
+        let bit = (safe[i >> 6] >> (i & 63)) & 1
+        assert (bit == 0) == (i < 8 || i > 248)
+    }
+    for seed in [0i32, 7, 249, 255] {
+        assert (try layout(Fields { initial: .Some(seed) })) is .Err(.Malformed)
+    }
+    // Both edges of 5 lead to 6. Only a second pass can remove 5 after 6.
+    let one = ONE_STATE
+    one[2] = 3
+    one[3] = 2
+    one[253] = 254
+    one[254] = 253
+    one[4] = 128
+    one[5] = 6
+    one[251] = 250
+    let f = Fields { coder: 2, one, initial: .Some(2) }
+    let cfg = parse_config(header_record(f))?
+    assert cfg.tables[0].initial[0] == 2
+    assert cfg.max_bits_per_byte > MAX_BITS_PER_SLICE_BYTE
+    let .RangeCustom(tab) = cfg.coder else { fail Error.Malformed }
+    assert tab[5] == 6
+    assert tab[261] == 6
+    let bits = safe_states(tab)
+    for i in [2u64, 3, 128] { assert (bits[i >> 6] >> (i & 63)) & 1 == 1 }
+    for i in [0u64, 4, 5, 6, 250, 251, 252] { assert (bits[i >> 6] >> (i & 63)) & 1 == 0 }
+    for seed in [0i32, 5] {
+        f.initial = .Some(seed)
+        assert (try layout(f)) is .Err(.Malformed)
+    }
+}
+
+test "Rice discards coded states including unsafe bytes and an implicit zero tail" {
+    let rice = unpack(
+        "562b84d0ae9d3a74e9d3a74e9ef8f1e3f309f984fcc27e613f309f984fcc27e6"
+        .concat("13f309f984fcc27e613f309f984fcc27e613f309f984fcc27e613f309f984fcc"
+        .concat("27e613f309f984fcc27e613f309f984fca8b930eaa"))
+    )?
+    assert rice.coder is .Rice
+    assert rice.tables[0].initial.is_empty()
+    assert rice.crc
+    assert !rice.intra_only
+    let huge = unpack(
+        "562b84d11a38c4fd7190908423ac910efc69e77d3bfb60c8c08a99"
+    )?
+    assert huge.tables.len() == 1
+    assert huge.tables[0].contexts == 16638
+    assert huge.tables[0].initial.is_empty()
+    assert huge.crc
+    assert huge.intra_only
+    let reader = RangeReader { part: .Configuration, low: 0 }
+    let scratch: Vec<u8> = []
+    let seeds: [u64; 4] = [0; 4]
+    let discarded = read_initial_states(
+        mut reader, [0, 0], mut scratch, 16638, false, [0; 4], mut seeds,
+    )?
+    assert discarded.is_empty()
+    assert reader.pos == 2
+    assert scratch.is_empty()
+    reader = RangeReader { part: .Configuration, low: 1, span: 256, pos: 2 }
+    let drained = read_initial_states(
+        mut reader, [0, 0], mut scratch, 16638, false, [0; 4], mut seeds,
+    )?
+    assert drained.is_empty()
+    assert reader.low == 0
+    assert reader.pos > 2
+    assert reader.pos < 64
+    // Identical implicit deltas reach state 249 with range coding.
+    let data = std.enc.hex_decode_vec(
+        "5600309c03b9b2f08345309bdbea53ab11d1edae397b7b0a64f3a63f"
+    )?
+    assert (try parse_config(data)) is .Err(.Malformed)
+}
+
+/// RFC 9043 §3.8.1.1.1: Closed mode permits refills beyond the first implicit zero.
+priv fn read_tail(data: [u8], part: Payload) -> u64 needs { std.test.Asserts } fails { Error } {
+    let r = start_range(data, part)?
+    let s: [u8; 32] = [128; 32]
+    for v in [3i32, 4, 1, 0, 8] { assert read_symbol(mut r, data, mut s, .Unsigned)? == v }
+    for flag in [1u8, 0] {
+        assert read_bit(mut r, data, mut s[0])? == flag
+        for _ in 0..2 { assert read_symbol(mut r, data, mut s, .Unsigned)? == 1 }
+    }
+    assert read_symbol(mut r, data, mut s, .Unsigned)? == 1
+    assert read_quant(mut r, data)?.contexts == 41
+    assert read_bit(mut r, data, mut s[0])? == 0
+    for _ in 0..2 { assert read_symbol(mut r, data, mut s, .Unsigned)? == 1 }
+    r.pos
+}
+
+test "omitted configuration zeros supply flags and successive state deltas" {
+    // Four three-way gradients give (3^4 + 1) / 2 contexts.
+    let full = header_record(Fields {
+        h: 1, v: 1, cols: 2, rows: 2, first: [2, 124, 1, 1, 128],
+    })
+    let last = full.len() - 5
+    assert full[last] == 0
+    let data = full.view_of()[..last]
+    assert read_tail(data, .Configuration)? >= data.len() + 2
+    assert (try read_tail(data, .Slice)) is .Err(.Malformed)
+    let stripped: Vec<u8> = []
+    stripped.push_bytes(data)
+    stripped.push_u32_be(parity(data))
+    let coded = std.enc.hex_decode_vec("5600309c334f67dcfaa952a54a961dbc7eef6f")?
+    let black = Vec.zeroed_u8(384)
+    let packet = encode(BLOCK, black)?
+    let explicit = Decoder.new(BLOCK, full)?
+    for record in [full, stripped, coded.clone()] {
+        let cfg = parse_config(record)?
+        assert cfg.format == .Yuv420p
+        assert cfg.cols == 2
+        assert cfg.rows == 2
+        assert cfg.crc
+        assert cfg.intra_only
+        assert cfg.tables.len() == 1
+        assert cfg.tables[0].contexts == 41
+        if record == coded {
+            assert cfg.tables[0].initial.len() == 1312
+            for i in 0..1312 {
+                assert cfg.tables[0].initial[i] == (129 + i / 32).to_u8()
+            }
+        } else {
+            assert cfg.tables[0].initial.is_empty()
+            let decoder = Decoder.new(BLOCK, record)?
+            assert explicit.tables[0].values == decoder.tables[0].values
+            assert decoder.decode(packet)? == black
+        }
+    }
+}

@@ -1,0 +1,281 @@
+/// Pure-Blood Metal Shading Language (MSL) emitter over `Prog`'s parsed WGSL subset.
+/// Emits `Frame` (buffer 0), `Params` (buffer 1, matching `pack_params` offsets with
+/// `static_assert`), reachable helpers with explicit uniform/budget forwarding, and
+/// `shader_vs`, `shader_fs`, and `shader_fs_pm`.
+namespace shader
+
+priv const U_FRAME: u8 = 1
+priv const U_PARAMS: u8 = 2
+priv const U_LOOP: u8 = 4
+priv const H_MOD: u32 = 1
+priv const H_SIGN: u32 = 2
+priv const H_FLB: u32 = 4
+priv const H_LEN: u32 = 8
+priv const H_DIST: u32 = 16
+priv const H_DIV: u32 = 32
+priv const H_IMOD: u32 = 64
+priv const H_DOT: u32 = 128
+priv const H_I32: u32 = 256
+priv const H_U32: u32 = 512
+priv const H_IADD: u32 = 1024
+priv const H_ISUB: u32 = 2048
+priv const H_IMUL: u32 = 4096
+priv const H_INEG: u32 = 8192
+priv const K_NONE: u8 = 255
+priv const MAX_MSL_DEPTH: u64 = 96
+priv const EC_UNKNOWN: u8 = 0
+priv const EC_NONCONST: u8 = 1
+priv const EC_FAULT: u8 = 2
+priv const EC_CONST: u8 = 3
+priv const EC_FALSE: u8 = 4
+priv const EC_TRUE: u8 = 5
+
+@derive(Copy)
+priv enum ConstEvalMode { Mandatory, Speculative }
+priv const SWZ_CH: [str; 4] = ["x", "y", "z", "w"]
+priv const BIN_SYM: [str; 16] = ["+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&", "|", "^", "<<", ">>"]
+
+priv struct MslInfo {
+    priv ty: Vec<u8>
+    priv val: Vec<Option<Val>>
+    priv const_ty: Vec<u8>
+    priv const_is_const: Vec<bool>
+    priv seq_ctor: Vec<bool>
+}
+priv struct MslMemo {
+    priv gen: u32 = 0
+    priv lc: Vec<LaneConst> = []
+    priv lc_gen: Vec<u32> = []
+    priv lc_state: Vec<u8> = []
+    priv ec: Vec<u8> = []
+    priv ec_gen: Vec<u32> = []
+}
+
+priv fn MslMemo.next(mut m: MslMemo) -> MslMemo {
+    if m.gen == std.u32.MAX {
+        m.lc_gen.clear()
+        m.ec_gen.clear()
+        m.gen = 0
+    }
+    m.gen += 1
+    std.mem.replace(mut m, MslMemo {})
+}
+
+/// Per-local-slot type, constant-analysis, dependency, and liveness state.
+priv struct SlotInfo {
+    priv const_val: Option<Val> = .None
+    priv int_val: Option<Val> = .None
+    priv deps: Vec<u64> = []
+    priv cdeps: Vec<u64> = []
+    priv lc: LaneConst = LaneConst {}
+    priv expr: u32 = NONE
+    priv ty: u8 = 0
+    priv const_state: u8 = 0
+    priv lc_state: u8 = 0
+    priv assigned: bool = false
+    priv is_const: bool = false
+    priv skip: bool = false
+    priv used: bool = false
+    priv sub_checked: bool = false
+}
+priv struct MslScan {
+    priv uses: u8 = 0
+    priv helpers: u32 = 0
+    priv ret_ty: u8 = 0
+    priv callees: Vec<u64> = []
+    priv consts: Vec<u64> = []
+    priv slots: Vec<u64> = []
+    priv slot_info: Vec<SlotInfo> = []
+    priv cvm: Vm = Vm {
+        stack: [], base: 0, ret: val_zero(), frame: [], params: [], fault: "", fault_line: 0,
+        steps: 0, loop_iters: 0, loop_limit: LoopLimit.PerLoopFault, check_finite: true,
+    }
+    priv memo: MslMemo = MslMemo {}
+    priv depth: u64 = 0
+    priv loop_depth: u32 = 0
+    priv skip_eval: bool = false
+    priv nonconst_reads: u64 = 0
+}
+priv struct MslEmit {
+    priv out: str = ""
+    priv uses: Vec<u8>
+    priv info: MslInfo
+    priv slot_info: Vec<SlotInfo> = []
+    priv ret_k: u8 = K_NONE
+    priv depth: u64 = 0
+}
+
+/// Allocates per-slot scan state and a matching constant-VM stack for `f`.
+priv fn msl_scan_for_func(f: Func, move memo: MslMemo) -> MslScan {
+    let ns: u64 = f.slots.to_u64()
+    let ar: u64 = f.arity.to_u64()
+    let slot_info: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(ns)
+    for _ in 0..ns { slot_info.push(SlotInfo {}) }
+    for i in 0..ar { slot_info[i].ty = f.ptys[i] }
+    let sc = MslScan { ret_ty: f.ret, slot_info, memo }
+    sc.cvm.check_finite = true
+    sc.cvm.stack = Vec.filled(ns, val_zero())
+    sc
+}
+
+/// Resets constant-VM fault and step counters without clearing `cvm.stack`.
+priv fn reset_const_vm(mut cvm: Vm) {
+    cvm.fault = ""
+    cvm.fault_line = 0
+    cvm.steps = 0
+    cvm.loop_iters = 0
+    cvm.depth = 0
+    cvm.base = 0
+}
+
+/// Emits a standalone MSL 3.x module for `sh` matching the two-buffer `Frame` (`[[buffer(0)]]`) /
+/// `Params` (`[[buffer(1)]]`) ABI, entry points `shader_vs` / `shader_fs` / `shader_fs_pm`, and
+/// shared per-fragment loop budget. Callers must compile the emitted source with
+/// `MTLMathModeSafe` / `-fmetal-math-mode=safe` (MSL 3.2+, macOS 15.0 / iOS 18.0; with `xcrun
+/// metal` pair it with `-mmacosx-version-min=15.0`). On MSL 3.0–3.1 SDKs (prior to macOS 15.0 /
+/// iOS 18.0), fall back to `opts.fastMathEnabled = NO` / `-fno-fast-math`; `MTLMathModeSafe`
+/// retains the default fast math functions while `-fno-fast-math` also switches those functions.
+/// Either mode disables fast-math assumptions that break `_s_i32`/`_s_u32` `isnan`/infinity
+/// saturation and the IEEE-754 parity of `_s_mod`, `fma`, `_s_sign`, and `faceforward`
+/// (including signed zero). Refuses `.GpuOnly` shaders (outside the parsed subset).
+pub fn Shader.msl(sh: Shader) -> str fails { Error } {
+    if sh.runs is .GpuOnly { fail serr("shader `${sh.id}` requires a GPU", 0) }
+    try { emit_shader_msl(sh)? } catch { e => fail rebase(e, sh.head_lines, sh.body_lines) }
+}
+
+priv fn emit_shader_msl(sh: Shader) -> str fails { Error } {
+    let p: view Prog = sh.prog
+    let nf: u64 = p.funcs.len()
+    let nc: u64 = p.consts.len()
+    if !schema_layout_ok(sh.schema) || p.fields.len() != sh.schema.params.len() { fail serr("invalid Params layout", 0) }
+    if p.const_vals.len() != nc { fail serr("unevaluated module constants", 0) }
+    if p.entry == NONE || p.entry.to_u64() >= nf || p.funcs[p.entry.to_u64()].body == NONE { fail serr("missing `shade` entry point", 0) }
+    let entry: u64 = p.entry.to_u64()
+    for fi in 0..nf {
+        let f: view Func = p.funcs[fi]
+        if f.body != NONE {
+            let ar: u64 = f.arity.to_u64()
+            if f.ptys.len() != ar || f.slots.to_u64() < ar { fail serr("invalid function signature", 0) }
+            if f.ret != 0 && !ty_ok(f.ret) { fail serr("invalid return type", 0) }
+            for i in 0..ar { if !ty_ok(f.ptys[i]) { fail serr("invalid parameter type", 0) } }
+        }
+    }
+    let info = MslInfo {
+        ty: Vec.filled(p.exprs.len(), 0u8),
+        val: Vec.filled(p.exprs.len(), Option<Val>.None),
+        const_ty: Vec.filled(nc, 0u8),
+        const_is_const: Vec.filled(nc, false),
+        seq_ctor: Vec.filled(p.exprs.len(), false),
+    }
+    let cvm: Vm = vm_new([], [], LoopLimit.PerLoopFault)
+    cvm.check_finite = true
+    let memo = MslMemo {}
+    for i in 0..nc {
+        let cty: u8 = p.consts[i].ty
+        if cty != 0 && !ty_ok(cty) { fail serr("invalid const type", 0) }
+        let cs = MslScan { memo: memo.next() }
+        let ety: u8 = scan_expr(p, p.consts[i].expr, mut cs, mut info)?
+        info.const_is_const[i] = cs.nonconst_reads == 0
+        memo = std.mem.replace(mut cs.memo, MslMemo {})
+        let ce: u64 = p.consts[i].expr.to_u64()
+        let cln: u64 = p.exprs[ce].line.to_u64()
+        if ety == 0 { fail serr("cannot bind void constant", cln) }
+        if cty != 0 { check_assign_ty(ety, cty, ce, info, "constant", cln)? }
+        reset_const_vm(mut cvm)
+        cvm.stack.clear()
+        let ev = eval(p, mut cvm, p.consts[i].expr)
+        if cvm.fault.len() > 0 { fail serr("const ${p.consts[i].name}: ${cvm.fault}", if cvm.fault_line > 0 { cvm.fault_line } else { cln }) }
+        check_val_finite(ev, cln)?
+        let v = p.const_vals[i]
+        if v.n == 0 || v.n > 4 || v.k > K_AF { fail serr("invalid constant value", cln) }
+        check_val_finite(v, cln)?
+        let mt: u8 = materialize_ty(ety)
+        info.const_ty[i] = if cty != 0 { cty }
+            else if is_abs(v.k) { ty_of(v.k, v.n) }
+            else if mt != 0 && ty_ok(mt) { mt }
+            else { ty_of(v.k, v.n) }
+    }
+    let scans: Vec<MslScan> = Vec.with_capacity<MslScan>(nf)
+    let uses: Vec<u8> = Vec.filled(nf, 0u8)
+    for fi in 0..nf {
+        let f: view Func = p.funcs[fi]
+        let sc = if f.body != NONE {
+            let ns: u64 = f.slots.to_u64()
+            let s = msl_scan_for_func(f, memo.next())
+            mark_assigned(p, f.body, 0, mut s.slot_info)?
+            scan_stmt(p, f.body, mut s, mut info)?
+            memo = std.mem.replace(mut s.memo, MslMemo {})
+            for si in s.slots { if si < ns { s.slot_info[si].used = true } }
+            let k: u64 = ns
+            while k > 0 {
+                k -= 1
+                if s.slot_info[k].used {
+                    let deps = std.mem.take(mut s.slot_info[k].deps)
+                    let cdeps = std.mem.take(mut s.slot_info[k].cdeps)
+                    for d in deps { if d < ns { s.slot_info[d].used = true } }
+                    for cd in cdeps { s.consts.push(cd) }
+                } else if !s.slot_info[k].assigned && s.slot_info[k].int_val is .Some(_) {
+                    s.slot_info[k].skip = true
+                }
+            }
+            s
+        } else {
+            MslScan { ret_ty: f.ret }
+        }
+        uses[fi] = sc.uses
+        scans.push(sc)
+    }
+    let reach: Vec<bool> = Vec.filled(nf, false)
+    reach[entry] = true
+    for _ in 0..nf {
+        for fi in 0..nf {
+            for ci in scans[fi].callees {
+                if reach[fi] { reach[ci] = true }
+                uses[fi] = uses[fi] | uses[ci]
+            }
+        }
+    }
+    check_no_recursion(scans.view_of(), entry)?
+    for fi in 0..nf {
+        if p.funcs[fi].body != NONE { check_seq_stmt(p, p.funcs[fi].body, uses.view_of(), mut info, 0)? }
+    }
+    let helpers: u32 = 0
+    let const_used: Vec<bool> = Vec.filled(nc, false)
+    for fi in 0..nf {
+        if reach[fi] {
+            helpers = helpers | scans[fi].helpers
+            for ci in scans[fi].consts { const_used[ci] = true }
+        }
+    }
+    let em = MslEmit { uses, info }
+    push_header(sh, p, helpers, const_used.view_of(), mut em)?
+    for fi in 0..nf {
+        if reach[fi] {
+            push_sig(p, fi, mut em)
+            em.out.push(";\n")
+        }
+    }
+    em.out.push("\n")
+    for fi in 0..nf {
+        if reach[fi] {
+            em.slot_info = std.mem.take(mut scans[fi].slot_info)
+            let fret: u8 = p.funcs[fi].ret
+            em.ret_k = if fret != 0 { ty_k(fret) } else { K_NONE }
+            let need_ret: bool = fret != 0 && !ends_with_return(p, p.funcs[fi].body, 0)
+            push_sig(p, fi, mut em)
+            em.out.push(" ")
+            if need_ret {
+                let fb: St = p.stmts[p.funcs[fi].body.to_u64()]
+                em.out.push("{\n")
+                if fb.op == S_BLOCK { for j in 0..fb.n.to_u64() { emit_stmt(p, p.list[fb.a.to_u64() + j], mut em)? } }
+                else { emit_stmt(p, p.funcs[fi].body, mut em)? }
+                em.out.push("  return ${zero_val(fret)};\n}\n")
+            } else {
+                emit_stmt(p, p.funcs[fi].body, mut em)?
+            }
+            em.out.push("\n")
+        }
+    }
+    push_entries(entry, mut em)
+    em.out
+}

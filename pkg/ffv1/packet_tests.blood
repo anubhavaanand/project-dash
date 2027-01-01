@@ -1,0 +1,778 @@
+namespace ffv1
+
+/// Fixed wire vectors use a base-256 interval encoder independent of RangeWriter.
+/// The expected samples are generated in display order, before prediction and RCT.
+priv fn wire(parts: Vec<str>) -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(std.text.join(parts, ""))?
+}
+
+priv fn ramp_plane(mut out: Vec<u8>, width: u64, height: u64, offset: u64) {
+    for y in 0..height {
+        for x in 0..width { out.push((x + 2 * y + offset).to_u8()) }
+    }
+}
+
+priv fn ramp_420(s: Size) -> Vec<u8> {
+    let out: Vec<u8> = []
+    ramp_plane(mut out, s.width, s.height, 0)
+    ramp_plane(mut out, s.width / 2, s.height / 2, 7)
+    ramp_plane(mut out, s.width / 2, s.height / 2, 14)
+    out
+}
+
+priv const LANDSCAPE: Size = Size { width: 32, height: 24 }
+
+test "slice layout and footer length preserve chroma across odd luma splits" {
+    assert slice_footer_len(false) == 3
+    assert slice_footer_len(true) == 8
+    let src = ramp_420(LANDSCAPE)
+    for cols in [2u64, 3, 4] {
+        for crc in [false, true] {
+            let e = Encoder.new(LANDSCAPE, EncoderOptions { cols, crc })?
+            let packet = e.encode(src)?
+            let off = SliceOffsets {}
+            slice_offsets_into(packet, cols * 2, crc, mut off)?
+            assert off.count == cols * 2
+            let decoder = Decoder.new(LANDSCAPE, e.configuration())?
+            assert decoder.decode(packet)? == src
+        }
+    }
+}
+
+priv fn protected_slice(payload: [u8], status: u8) -> Vec<u8> {
+    let packet: Vec<u8> = []
+    packet.push_bytes(payload)
+    packet.push_u24_be(payload.len().to_u32())
+    packet.push(status)
+    let sum = parity(packet)
+    packet.push_u32_be(sum)
+    packet
+}
+
+test "valid parity cannot hide a slice error flag or unconsumed payload" {
+    let e = Encoder.new(BLOCK, EncoderOptions { cols: 1, rows: 1 })?
+    let d = Decoder.new(BLOCK, e.configuration())?
+    let src = ramp_420(BLOCK)
+    let packet = e.encode(src)?
+    let last = packet.len() - 1
+    packet[last] ^= 1
+    assert (try d.decode(packet)) is .Err(.ChecksumMismatch)
+    assert (try d.decode([0, 0, 0, 0])) is .Err(.Truncated)
+    packet[last] ^= 1
+    packet.truncate(last - 7)
+    assert d.decode(protected_slice(packet, 0))? == src
+    let flagged = protected_slice(packet, 1)
+    assert parity(flagged) == 0
+    assert (try d.decode(flagged)) is .Err(.Malformed)
+    packet.push(0)
+    let extra = protected_slice(packet, 0)
+    assert parity(extra) == 0
+    assert (try d.decode(extra)) is .Err(.Malformed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn reject_packet(mut d: Decoder, packet: [u8]) -> Option<Error> {
+    let result = try d.decode(packet)
+    result.err()
+}
+
+priv fn preflight(mut d: Decoder, packet: [u8], expected: Error) needs { std.test.Asserts } {
+    let count = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let error = reject_packet(mut d, packet)
+    assert std.perf.heap_allocs() == count
+    assert std.perf.heap_bytes() - bytes < 65536
+    assert error is .Some(e) && e == expected
+}
+
+test "large frame preflight rejects short slices and an initial inter frame without allocation" {
+    let size = Size { width: 4096, height: 4096 }
+    let d = Decoder.new(size, configuration())?
+    preflight(mut d, [0; 4], .Truncated)
+    preflight(mut d, [0; 32], .Truncated)
+    let corrupt: [u8; 32] = [0; 32]
+    corrupt[31] = 1
+    preflight(mut d, corrupt, .ChecksumMismatch)
+    let flagged = protected_slice([], 1)
+    assert parity(flagged) == 0
+    flagged.resize_u8(32, 0)
+    preflight(mut d, flagged, .Malformed)
+    let extra: [u8; 33] = [0; 33]
+    extra[0] = 255
+    preflight(mut d, extra, .Malformed)
+    let distinct: Vec<u8> = []
+    for i in 0..4 {
+        let w = RangeWriter { bytes: [] }
+        write_slice_header(mut w, i % 2, i / 2, 2, true)
+        finish_range(mut w, .Slice)
+        w.bytes.resize_u8(64, 0)
+        distinct.push_bytes(protected_slice(w.bytes, 0))
+    }
+    assert prepare_key(Decoder.new(BLOCK, configuration())?, distinct)?
+    preflight(mut d, distinct, .Malformed)
+    for n in [2u64, 64] {
+        let repeated: Vec<u8> = []
+        let data: Vec<u8> = [0xfc, 0x41]
+        data.resize_u8(n, 0)
+        let slice = protected_slice(data, 0)
+        for _ in 0..4 { repeated.push_bytes(slice) }
+        assert repeated.len() == (n + 8) * 4
+        preflight(mut d, repeated, .Malformed)
+    }
+    for n in [1u64, 2, 64, 35546] {
+        let slice = protected_slice(Vec.zeroed_u8(n), 0)
+        let packet: Vec<u8> = []
+        for _ in 0..4 { packet.push_bytes(slice) }
+        if n == 1 {
+            preflight(mut d, packet, .Truncated)
+        } else {
+            preflight(mut d, packet, .Malformed)
+        }
+        if n == 35546 {
+            assert n == (2048 * 2048 * 3 / 2 + 10) / 177 + 1
+            let inter = Decoder.new(size, encode_config(.Yuv420p, 2, 2, true, false))?
+            preflight(mut inter, packet, .Malformed)
+            assert !inter.state.keyframe_seen
+        }
+    }
+    let medium = Size { width: 256, height: 256 }
+    let dst = Decoder.new(medium, configuration())?
+    let zeros = Vec.zeroed_u8(98304)
+    assert dst.decode(encode(medium, zeros)?)? == zeros
+}
+
+test "short unchecked payloads fail before frame allocation across entropy coders" {
+    let short: [u8; 5] = [0, 0, 0, 0, 2]
+    for f in [
+        Fields { coder: 0, chroma: 0, ec: 0 },
+        Fields { coder: 2, space: 1, alpha: 1, ec: 0 },
+    ] {
+        let d = Decoder.new(BLOCK, header_record(f))?
+        preflight(mut d, short, .Malformed)
+    }
+    let wide = Size { width: 32, height: 16 }
+    for format in [PixelFormat.Gray8, .Yuva444p] {
+        let d = Decoder.new(wide, encode_config(format, 1, 1, false, true))?
+        preflight(mut d, [0, 0, 0, 1], .Truncated)
+        preflight(mut d, short, .Malformed)
+    }
+    for format in [PixelFormat.Rgba8, .Yuva444p16le, .Rgba16le] {
+        let d = Decoder.new(BLOCK, encode_config(format, 1, 1, false, true))?
+        preflight(mut d, short, .Malformed)
+    }
+}
+
+/// The header is valid at both lengths. Stop before the synthetic sample data
+/// so a later entropy error cannot mask a missing minimum-length check.
+priv fn check_minimum(d: Decoder, minimum: u64) needs { std.test.Asserts } fails { Error } {
+    let w = RangeWriter { bytes: [] }
+    write_slice_header(mut w, 0, 0, 3, true)
+    finish_range(mut w, .Slice)
+    assert w.bytes.len() < minimum
+    for n in [minimum - 1, minimum] {
+        w.bytes.resize_u8(n, 0)
+        let packet = w.bytes.clone()
+        packet.push_u24_be(n.to_u32())
+        let offsets = SliceOffsets {}
+        let headers = empty_slice_headers()
+        slice_offsets_into(packet, 1, false, mut offsets)?
+        let result = try prepare_slices_into(d, packet, offsets, mut headers)
+        if n < minimum {
+            assert result is .Err(.Malformed)
+        } else {
+            assert result is .Ok(true)
+        }
+    }
+}
+
+test "one-cell alpha headers cross both sample and Rice row length limits" {
+    let record = header_record(Fields { coder: 0, space: 1, alpha: 1, ec: 0 })
+    check_minimum(Decoder.new(BLOCK, record)?, 9)?
+    for fmt in [PixelFormat.Rgba8, .Yuva444p16le, .Rgba16le] {
+        let d = Decoder.new(BLOCK, encode_config(fmt, 1, 1, false, true))?
+        check_minimum(d, 6)?
+    }
+    let size = Size { width: 32, height: 16 }
+    let planar = Decoder.new(size, encode_config(.Yuva444p, 1, 1, false, true))?
+    check_minimum(planar, 12)?
+}
+
+/// Build alpha slice headers independently of the encoder's fixed 1x1 grid cells.
+/// rect holds x, y, width and height in grid units.
+priv fn alpha_slice(mut packet: Vec<u8>, rect: [i32; 4], picture: i32, n: u64) {
+    let w = RangeWriter { bytes: [] }
+    if packet.is_empty() {
+        let key: u8 = 128
+        write_bit(mut w, mut key, 1)
+    }
+    let s: [u8; 32] = [128; 32]
+    for v in [rect[0], rect[1], rect[2] - 1, rect[3] - 1, 0, 0, 0, picture, 4, 3] {
+        write_symbol(mut w, mut s, .Unsigned, v)
+    }
+    finish_range(mut w, .Slice)
+    w.bytes.resize_u8(n, 0)
+    packet.push_bytes(w.bytes)
+    packet.push_u24_be(n.to_u32())
+}
+
+priv fn prepare_key(d: Decoder, packet: [u8]) -> bool fails { Error } {
+    let offsets = SliceOffsets {}
+    let headers = empty_slice_headers()
+    slice_offsets_into(packet, d.cols * d.rows, d.crc, mut offsets)?
+    prepare_slices_into(d, packet, offsets, mut headers)?
+}
+
+test "merged alpha slices require the full sample count and valid picture structure" {
+    let size = Size { width: 32, height: 16 }
+    let d = Decoder.new(size, encode_config(.Yuva444p, 2, 1, false, true))?
+    let merged = [0i32, 0, 2, 1]
+    // A single cell needs six bytes. Both cells together need twelve.
+    for picture in 0..=4 {
+        let packet: Vec<u8> = []
+        alpha_slice(mut packet, merged, picture.to_i32(), 12)
+        if picture < 4 {
+            assert prepare_key(d, packet)?
+        } else {
+            assert (try prepare_key(d, packet)) is .Err(.Malformed)
+            preflight(mut d, packet, .Malformed)
+        }
+    }
+    let short: Vec<u8> = []
+    alpha_slice(mut short, merged, 3, 11)
+    assert (try prepare_key(d, short)) is .Err(.Malformed)
+    preflight(mut d, short, .Malformed)
+    // Each invalid rectangle still covers two distinct linear cell indices.
+    for rect in [
+        [2i32, 0, 2, 1], [3, 0, 2, 1], [1, 0, 2, 1],
+        [0, 1, 2, 1], [0, 2, 2, 1], [0, 0, 1, 2],
+    ] {
+        let packet: Vec<u8> = []
+        alpha_slice(mut packet, rect, 3, 32)
+        assert (try prepare_key(d, packet)) is .Err(.Malformed)
+    }
+    // The bottom two rows span 12 lines, while the top two span only 11.
+    let odd = Size { width: 38, height: 17 }
+    let grid = Decoder.new(odd, encode_config(.Yuva444p, 2, 3, false, true))?
+    for n in [10u64, 11] {
+        let packet: Vec<u8> = []
+        alpha_slice(mut packet, [0, 0, 2, 1], 3, 8)
+        alpha_slice(mut packet, [0, 1, 2, 2], 3, n)
+        let result = try prepare_key(grid, packet)
+        if n == 10 {
+            assert result is .Err(.Malformed)
+        } else {
+            assert result is .Ok(true)
+        }
+    }
+}
+
+/// Merge both columns of a 2x2 grid, retaining a separate model for each row.
+priv fn merged_rows(size: Size, pixels: [u8]) -> Vec<u8> fails { Error } {
+    let q = encoder_quant()
+    let packet: Vec<u8> = []
+    let states: Vec<u8> = []
+    for y in 0..2 {
+        let w = RangeWriter { bytes: [] }
+        if y == 0 {
+            let key: u8 = 128
+            write_bit(mut w, mut key, 1)
+        }
+        let s: [u8; 32] = [128; 32]
+        for v in [0i32, y.to_i32(), 1, 0, 0, 0, 3, 4, 3] {
+            write_symbol(mut w, mut s, .Unsigned, v)
+        }
+        for p in 0..3 {
+            if p != 2 { reset_states(mut states, q)? }
+            let area = slice_region_fmt(size, .Yuv420p, 2, 2, 0, y, 2, 1, p)
+            write_plane(mut w, q, mut states, area, pixels)?
+        }
+        finish_range(mut w, .Slice)
+        packet.push_bytes(protected_slice(w.bytes, 0))
+    }
+    packet
+}
+
+test "coverage accepts merged rows or 256 cells but rejects gaps and overlaps" {
+    let d = Decoder.new(BLOCK, configuration())?
+    let src = test_pixels(384, 8, 404)
+    let rows = merged_rows(BLOCK, src)?
+    assert d.decode(rows)? == src
+    let off = SliceOffsets {}
+    slice_offsets_into(rows, 4, true, mut off)?
+    assert off.count == 2
+    assert (try d.decode(rows.view_of()[..off.starts[1]])) is .Err(.Malformed)
+    let overlap = std.enc.hex_decode_vec("3dfdffffffe0000006006a2cce21")?
+    rows.push_bytes(overlap)
+    assert (try d.decode(rows)) is .Err(.Malformed)
+    for crc in [true, false] {
+        let e = Encoder.new(BLOCK, EncoderOptions { cols: 16, rows: 16, crc })?
+        let tiny = Decoder.new(BLOCK, e.configuration())?
+        let packet = e.encode(src)?
+        let offsets = SliceOffsets {}
+        slice_offsets_into(packet, 256, crc, mut offsets)?
+        assert offsets.count == 256
+        assert tiny.decode(packet)? == src
+    }
+    let bare = Decoder.new(BLOCK, encode_config(.Yuv420p, 2, 2, false, true))?
+    assert (try bare.decode([0, 0])) is .Err(.Truncated)
+    let bad: [u8; 13] = [0; 13]
+    bad[0] = 255
+    assert (try bare.decode(bad)) is .Err(.Malformed)
+}
+
+test "above 101376 pixels each slice may cover at most a quarter of the raster" {
+    // RFC 9043 §5 caps each slice at one quarter above the threshold.
+    assert RFC9043_MIN_MULTI_SLICE_PIXELS == 101376
+    let below = Size { width: 352, height: 288 }
+    let above = Size { width: 352, height: 290 }
+    let e = Encoder.new(below, EncoderOptions { cols: 1, rows: 1 })?
+    let d = Decoder.new(below, e.configuration())?
+    let src = Vec.zeroed_u8(152064)
+    assert d.decode(e.encode(src)?)? == src
+    for cols in [1u64, 3] {
+        let cfg = encode_config(.Yuv420p, cols, 1, true, true)
+        assert (try Decoder.new(above, cfg)) is .Err(.Malformed)
+    }
+    // A complete two-row cover exceeds the per-slice cap, even with enough data.
+    let large = Decoder.new(above, configuration())?
+    let four = Vec.zeroed_u8(153120)
+    let packet = merged_rows(above, four)?
+    preflight(mut large, packet, .Malformed)
+    assert large.decode(encode(above, four)?)? == four
+}
+
+test "gray validates the spare index and planar alpha uses the third index" {
+    // RFC 9043 §3.6: alpha uses qti[2] even without chroma.
+    assert plane_quant_index(.Ya8p, 0, 0, 1, 2) == 0
+    assert plane_quant_index(.Ya8p, 1, 0, 1, 2) == 2
+    assert plane_quant_index(.Yuva444p, 3, 0, 1, 2) == 2
+    let gray = Decoder.new(BLOCK, encode_config(.Gray8, 1, 1, true, true))?
+    let expected: Vec<u8> = []
+    ramp_plane(mut expected, 16, 16, 0)
+    let valid = wire([
+        "fc39b0000000024bce91ab33ea16a30405b4c4d3bb326b4e823200001a007a6845b1",
+    ])?
+    assert gray.decode(valid)? == expected
+    let bad = wire([
+        "f9320f00000000aa2bacadcd1e3829794d2a0a9270a0dee3a78300001a00c6d2fc9b",
+    ])?
+    preflight(mut gray, bad, .Malformed)
+    let header = RangeWriter { bytes: [] }
+    let key: u8 = 128
+    write_bit(mut header, mut key, 1)
+    let s: [u8; 32] = [128; 32]
+    for v in [0i32, 0, 0, 0, 0, 1, 3, 0, 0] {
+        write_symbol(mut header, mut s, .Unsigned, v)
+    }
+    finish_range(mut header, .Slice)
+    header.bytes.push_bytes([0; 8])
+    preflight(mut gray, protected_slice(header.bytes, 0), .Malformed)
+    ramp_plane(mut expected, 16, 16, 7)
+    let ya = Decoder.new(BLOCK, wire([
+        "56003088ea25c6a6307dbe1509964b92ee3a4950a142850a142850a1427a401070cfe5",
+    ])?)?
+    assert ya.format() == .Ya8p
+    assert ya.coder is .RangeDefault
+    let flat_alpha = wire([
+        "fb6b980000000064042cf0ee8a798165a4d9ce8cd5cb610f219ea1c000002bf00f891954c8e5",
+        "c34ec618315c46f855369aac0000320012d07f89",
+    ])?
+    let standard_alpha = wire([
+        "f987980000000064042cf0ee8a798165a4d9ce8cd5cb610f219ea1c000000047708841edf27d",
+        "7c5f2761b0c566dd287a458a0000320011e334a2",
+    ])?
+    assert ya.decode(flat_alpha)? == expected
+    assert ya.decode(standard_alpha)? == expected
+}
+
+test "Rice run mode and custom range transitions reproduce grayscale samples" {
+    let config = std.enc.hex_decode_vec("562b83c1102171ff3a8527d69bb1a0e867f5972e4a727bd733")?
+    let rice = Decoder.new(BLOCK, config)?
+    assert rice.coder is .Rice
+    let expected: Vec<u8> = []
+    ramp_plane(mut expected, 16, 16, 0)
+    let textured = wire([
+        "fc32a6d2d2be97b6aaaaaafaaaaaaab6aaaaaaab555555575555555555555555555555555555",
+        "5555555555555555555555555555555555555555555555555f5fffc000004200f0ed4bb5",
+    ])?
+    assert rice.decode(textured)? == expected
+    let solid = Decoder.new(Size { width: 32, height: 16 }, config)?
+    let black = std.enc.hex_decode_vec("fc32ffffffff00000600e9467e7a")?
+    assert solid.decode(black)? == Vec.zeroed_u8(512)
+    let custom = Decoder.new(BLOCK, wire([
+        "560873ffef01770c12c16de41dd6dd061dda50c6ee4b29a4bb769d000d3604d5",
+    ])?)?
+    assert custom.coder is .RangeCustom(t) && t.len() == 512
+    assert custom.coder is .RangeCustom(t) && t[384] == 136
+    assert custom.coder is .RangeCustom(t) && t[128] == 120
+    let packet = wire([
+        "fc0e3400000003602cf5d783f58dd31147715f81ee4e24db750700001a0035f6e900",
+    ])?
+    assert custom.decode(packet)? == expected
+}
+
+/// Flat runs break at different columns on consecutive rows. The next four
+/// rows vary in all channels before the final repeated high-contrast row.
+priv fn texture(x: u64, y: u64, p: u64) -> u8 {
+    if y < 2 { return 0 }
+    if y == 2 { return if x == 11 { 80 } else { 0 } }
+    if y == 3 { return if x == 10 { 234 } else { 0 } }
+    if y >= 8 { return (p * 73 + x * 7 + x * x * 5).to_u8() }
+    (x * (29 + 13 * p) + y * y * 19 + p * 73 + x * y * 7).to_u8()
+}
+
+test "Rice and custom range reset before Cb and carry chroma history into Cr" {
+    let expected: Vec<u8> = []
+    for p in 0..3 {
+        let side: u64 = if p == 0 { 16 } else { 8 }
+        for y in 0..side {
+            for x in 0..side { expected.push(texture(x, y, p)) }
+        }
+    }
+    assert expected.len() == 384
+    let config = wire([
+        "562b84fa86db6547d06c2b22c6d1f655239993ddb700664299c2",
+    ])?
+    let rice = Decoder.new(BLOCK, config)?
+    assert rice.coder is .Rice
+    assert rice.format() == .Yuv420p
+    assert rice.tables[0].contexts == 666
+    assert rice.intra_only
+    assert rice.crc
+    let packet = wire([
+        "fc1580fffcc0024c002532003000920b8e8e4e6e0000ceeae2dc000ce001e80015ed8d4307b0009f",
+        "000749740e4771a590004ff05381401c0014ce427d61ecac2ec005192427b200034608295f48dc89",
+        "68ace4fd089e4c0e0002b8abe01131013b6bf1d8c474f4b2c6160a725257e725bfeebbfeebffffff",
+        "ffffffffffffc000394002049a001024d26928002040027c5000850e65483c0008e0005304718000",
+        "a400cccabe082838a048e000557ffc1f4c46435a8cc4ab51826321b623e1ae1252c414ea274139e5",
+        "0fe6fd20ba680000ce00b8d02924",
+    ])?
+    // SAR 1:1 narrows the interval enough for the sentinel itself to refill.
+    let offsets = SliceOffsets {}
+    let headers = empty_slice_headers()
+    slice_offsets_into(packet, 1, true, mut offsets)?
+    assert prepare_slices_into(rice, packet, offsets, mut headers)?
+    assert headers.items[0].reader.span == 469
+    assert rice.decode(packet)? == expected
+    // SAR 4:3. Raise every nonzero one-state target by two, capped at 248.
+    let custom = Decoder.new(BLOCK, wire([
+        "56086b8f04f7853ec1d2db039b71cc1d450c647ffff98dd1a2085985b80b155a2fb021d018a544e7",
+        "cf9a909f694ec7",
+    ])?)?
+    assert custom.format() == .Yuv420p
+    assert custom.intra_only
+    assert custom.crc
+    let .RangeCustom(tab) = custom.coder else { fail Error.Malformed }
+    assert tab.len() == 512
+    for i in 8..=248 {
+        assert tab[256 + i] == std.num.min<u8>(ONE_STATE[i] + 2, 248)
+    }
+    let encoded = wire([
+        "fb6c6ed6cadd13ba886e2bd4a79f767c91b07a0b0b3249fbd1dce176c56d839ed097fae92f03ab80",
+        "053bda719b6bad923ee82ddda1c58bee4a5ddb2f52aef692ec7bdfd3705ebd50ec4a48dc9365ef6e",
+        "78c14f38dac3a473ae91ea2f653453ac277c5d0a5d9e5bcb87d025dd4c449f8a46ffffffffffa1c6",
+        "4c38ef9d0e3f573604525fe65ade64c05fa0fe546cf78e0bf1067c1ba41013ffb483a1603df1a6d1",
+        "ef0bb5dbc0766fbbefc78c87b80eafc3b29c8b22b8adb17c64c8087d8b1343ac73e5c7b66a6f04ea",
+        "520000c9004df4e686",
+    ])?
+    assert custom.decode(encoded)? == expected
+}
+
+priv const RGBA_RICE: str =
+    "5619e8db0581091fa3cfb774fc66f9f9e85660bb78cdb69804d6862f749448f7fe4b957a728537bb56de"
+
+test "Rice RCT interruptions preserve the run index across RGBA rows and planes" {
+    let expected: Vec<u8> = []
+    for y in 0..16 {
+        for x in 0..16 {
+            for p in 0..4 { expected.push(texture(x, y, p)) }
+        }
+    }
+    let config = std.enc.hex_decode_vec(RGBA_RICE)?
+    golden(.Rgba8, .Rice, config, wire([
+        "fd20c0ff8000fa787f7ff2c0012600094e580024c00129500072000391394001c8000e44806e9c33",
+        "27ba129c231144000af8003a88434417e0654003b438e3e38e3e3a1e68dc625a5248003b63900a18",
+        "fa21bf4637a8c76caca0ec1d52f2f1d9a5c290002d4420405f30c0026abf2f00016a00033000252e",
+        "98e5f2ec00c3000198000e857600004f00016c0005ec3f0831c0a00f0003e8febf4fc3defcbdef64",
+        "11fc7ae050180c000fa3fcfe3d6febf4fc3df0682c160b0582412000a500049e3c1f8b58dd88d188",
+        "001278fa228a28038002580009a0004c11942fc870a010000ce00082e2004000410001a0003e8fdc",
+        "1df87da170b85c2a14fac321cf942a7f5ef7b1ea7f6291389c4a2525223b87cc84000a62b0a99f9e",
+        "7d4b0ab0017614000ceb74000d12394083469d8000542800199bc000f80013e340002a000b60b1f1",
+        "f1f1d1c3c477430eb1fb292727278249494949488ee861d63a202647340cdf0414a98dc82628fd6c",
+        "3faf290a5680118002e2cdc0002d190100002f3dd0140007603a5e26801c7e5a80070208000ba105",
+        "604f01f65083000fa3c6fd3bd20a32eda684e7fa5876b2dc43be130883430007d00015d3e00ac616",
+        "78001f9f27ba7e816f94f000d386f94a4a492569f252b5b552c96b56fb96ffbaf6afeeeffbaffffd",
+        "fffffffffffffffffffffffffffff00001ef0037a1928a",
+    ])?, expected)?
+    golden(.Rgba8, .Rice, config, wire([
+        "f4a386ff8000fa787f7ff2c00126000959cb0004980025654001c8000e4ce500072000393201ba68",
+        "d400102e4486e884d3800578001d64a1ae0120195000ed8e48e8e58e80076c724766a625a50003b6",
+        "3900a18f9a1cf3639e6c76cac98ee1d92b291d9a5c290002d0410009a9f982001355e182000b4000",
+        "1900012d74c12f97000614000cc000742bb0188000b60002e18fc20c70280120007d0003e8febf40",
+        "01da1faf03bd097ddda86c324000fa3fafc3defcbeaf93ad118843e1d0d8ca000a500049c6000ba0",
+        "004a27ec4c18a001271a38618500200025c00098ac000c100026d98fe180200019c001060002ada0",
+        "0082000340007d0003e90003e83f20b0907070403eca438f9908febfa3d4790f58c8b8a8a8989881",
+        "ee3c6220002900069433b013deb030c003700007e0019d6e8001a032181c618f60002a14000ce380",
+        "0c8004f8001520c000b20b05878787861f23da38798f58c8b8b8ba09048a8a8a8a1ed1c3cc784449",
+        "0ee8694de318ed1eb00011051fad87f5e5214ad00220005d01000e00059000240000980005c25f82",
+        "8000e4000de00d14400e3f27400381040005d082b02780fb28418007d1e37e9de9051cb6d34273fd",
+        "2c3b596e21df098441a18003e8000af070da30f30000eff93e53b3c035140e0019b0009243924924",
+        "92929257ffdfffe49255ada49492525249552fc92afe4cabb5befd5ffad5ed7f7d7ff5bfffffffff",
+        "fffffffffffffffffc00021100a8379da9",
+    ])?, expected)?
+}
+
+test "Rice sentinel refill advances the bit reader and rejects invalid offsets" {
+    // RFC 9043 §3.8.1.1.1: discard either sentinel value before locating Rice bits.
+    let data: [u8; 3] = [0, 0, 0xff]
+    for low in [0u32, 300] {
+        let r = RangeReader { low, span: 400, pos: 2, part: .Slice }
+        let br = start_rice_slice(mut r, data)?
+        assert r.pos == 3
+        assert br.pos == 16
+        assert br.end == 24
+    }
+    for pos in [0u64, 5] {
+        let r = RangeReader { low: 0, pos, part: .Slice }
+        assert (try start_rice_slice(mut r, data)) is .Err(.Malformed)
+    }
+}
+
+test "Rice drift wraps at both bias limits and rescales before incrementing" {
+    // k = 1, code 010 gives +1. Wrapping positive drift subtracts the new count.
+    let start = BitReader { pos: 0, end: 8 }
+    let br = start
+    let s = VlcState { count: 3 }
+    assert read_vlc_symbol_bits(mut br, [0x40], mut s, 8)? == 1
+    assert br.pos == 3
+    assert s.count == 4
+    assert s.bias == 1
+    assert s.drift == -3
+    br = start
+    s = VlcState { count: 3, bias: 127 }
+    assert read_vlc_symbol_bits(mut br, [4], mut s, 8)? == -124
+    assert s.bias == 127
+    assert s.drift == 0
+    br = start
+    s = VlcState { count: 3 }
+    assert read_vlc_symbol_bits(mut br, [0x18], mut s, 8)? == -4
+    assert s.bias == -1
+    assert s.drift == 0
+    br = BitReader { pos: 0, end: 16 }
+    s = VlcState { count: 3, bias: -128 }
+    assert read_vlc_symbol_bits(mut br, [0, 0xc0], mut s, 8)? == 119
+    assert s.bias == -128
+    assert s.drift == -3
+    // The sign inversion is strict at exactly half the count.
+    br = start
+    s = VlcState { count: 2, drift: -1 }
+    assert read_vlc_symbol_bits(mut br, [0x40], mut s, 8)? == 1
+    br = start
+    s = VlcState { count: 3, drift: -2 }
+    assert read_vlc_symbol_bits(mut br, [0x40], mut s, 8)? == -2
+    br = start
+    s = VlcState { count: 128, drift: -10, error_sum: 129, bias: 2 }
+    assert read_vlc_symbol_bits(mut br, [0x40], mut s, 8)? == 3
+    assert s.count == 65
+    assert s.drift == -5
+    assert s.error_sum == 65
+    assert s.bias == 2
+}
+
+test "Rice ignores a one sentinel but rejects an overlong encoding of u=11" {
+    let record = std.enc.hex_decode_vec("562b83c1102171ff3a8527d69bb1a0e867f5972e4a727bd733")?
+    let d = Decoder.new(BLOCK, record)?
+    let black = std.enc.hex_decode_vec("fc3afffffff8000006009ce7565b")?
+    let data = black.view_of()[..black.len() - 8]
+    let offsets = SliceOffsets {}
+    let headers = empty_slice_headers()
+    slice_offsets_into(black, 1, true, mut offsets)?
+    assert prepare_slices_into(d, black, offsets, mut headers)?
+    let r = headers.items[0].reader
+    let sentinel: u8 = 129
+    assert read_bit(mut r, data, mut sentinel)? == 1
+    assert data[r.pos - 1] == 255
+    assert d.decode(black)? == Vec.zeroed_u8(256)
+    // First sample 250 gives -6, folded unsigned code 11, k=2.
+    let canonical = std.enc.hex_decode_vec("fc321e57ffcfffffff00000900b7fabc21")?
+    let escaped = std.enc.hex_decode_vec("fc32000004afff9ffffffe00000b00b2399d65")?
+    assert d.decode(canonical)? == Vec.filled(256, 250)
+    assert parity(escaped) == 0
+    assert (try d.decode(escaped)) is .Err(.Malformed)
+}
+
+test "Rice validates zero padding, exact consumption and the unary escape boundary" {
+    let padding = BitReader { pos: 7, end: 8 }
+    assert (try finish_rice_slice(mut padding, [1])) is .Err(.Malformed)
+    let trailing = BitReader { pos: 8, end: 16 }
+    assert (try finish_rice_slice(mut trailing, [0, 0])) is .Err(.Malformed)
+    let valid = BitReader { pos: 7, end: 8 }
+    finish_rice_slice(mut valid, [0xfe])?
+    assert valid.pos == 8
+    let a = BitReader { pos: 0, end: 24 }
+    let b = a
+    let c = a
+    assert (try read_ur_golomb_bits(mut a, [0, 0, 0], 0, 8)) is .Err(.Malformed)
+    assert read_ur_golomb_bits(mut b, [0, 0, 16], 0, 8)? == 12
+    assert b.pos == 20
+    let vlc = VlcState {}
+    assert (try read_vlc_symbol_bits(mut c, [0, 15, 80], mut vlc, 8)) is .Err(.Malformed)
+    assert c.pos == 20
+    let end = BitReader { pos: 8, end: 8 }
+    assert (try read_gbit(mut end, [0, 0])) is .Err(.Malformed)
+    // RFC 9043 §3.8.2.1.2: at k=2 the smallest canonical ESC is 48.
+    let start = BitReader { pos: 0, end: 24 }
+    a = start
+    b = start
+    assert (try read_ur_golomb_bits(mut a, [0, 2, 0x40], 2, 8)) is .Err(.Malformed)
+    assert read_ur_golomb_bits(mut b, [0, 2, 0x50], 2, 8)? == 48
+    a = start
+    b = start
+    vlc = VlcState {}
+    assert read_vlc_symbol_bits(mut a, [0, 15, 0xa0], mut vlc, 9)? == -256
+    assert a.pos == 21
+    vlc = VlcState {}
+    let overflow = try read_vlc_symbol_bits(mut b, [0, 15, 0xa8], mut vlc, 9)
+    assert overflow is .Err(.Malformed)
+    assert b.pos == 21
+}
+
+@derive(Copy)
+priv enum CoderKind {
+    Rice
+    Default
+    Custom
+}
+
+priv fn check_coder(d: Decoder, kind: CoderKind) needs { std.test.Asserts } {
+    match kind {
+        .Rice => { assert d.coder is .Rice },
+        .Default => { assert d.coder is .RangeDefault },
+        .Custom => { assert d.coder is .RangeCustom(tab) && tab.len() == 512 },
+    }
+}
+
+priv fn golden(
+    format: PixelFormat, kind: CoderKind, record: [u8], packet: [u8], expected: [u8],
+) needs { std.test.Asserts } fails { Error } {
+    let d = Decoder.new(BLOCK, record)?
+    check_coder(d, kind)
+    assert d.format() == format
+    assert d.frame_bytes() == expected.len()
+    if d.tables.get_view(1) is .Some(q) && q.contexts == 7563 {
+        assert q.values[769] != 0
+    }
+    assert std.bytes.eq(d.decode(packet)?, expected)
+}
+
+test "five-gradient RGBA ramps decode under both range coders" {
+    let expected: Vec<u8> = []
+    for y in 0..16 {
+        for x in 0..16 {
+            for c in 0..4 { expected.push((x + 2 * y + 7 * c).to_u8()) }
+        }
+    }
+    golden(.Rgba8, .Default, wire([
+        "55f646db809d537eb6fe15c25d9cd3e7e25e3af1e4865c43d7af8d95fed871dd473fba1df4c8edc32538",
+    ])?, wire([
+        "f4a4f4efc0a5755c34571f803cd76c83c43cf7ce01d0d16fc6f7656cdb56ac4b34671288fcf231bf",
+        "d7c32f6788c0f5dfdaf167070b0488b381f133d8a7bef2ea8ffb237977b80b160000480063512b7f",
+    ])?, expected)?
+    golden(.Rgba8, .Custom, wire([
+        "560873ffef01751ea76284518df07f6cb8afd271d71681b0ad5ae2ebd7a6afb94e78739f5ffc",
+        "9ebc7c1e1a000cda8b23",
+    ])?, wire([
+        "f4307affc35368d623a85f349e2d95a9d8932a894f9e1510ffdbf673b4823ceaec2493ffe90e554d",
+        "b82c6a9dc0f138bfff4518771929a5182496f2fca4916cbaa02f50f4f66ab400004700b99b037b",
+    ])?, expected)?
+}
+
+test "wide five-gradient and four-slice packets decode across range coders" {
+    let edge: [u16; 4] = [0, 65535, 32768, 32767]
+    let gray: Vec<u8> = []
+    let rgba: Vec<u8> = []
+    for y in 0..16 {
+        for x in 0..16 {
+            let v = if y == 0 { edge[x % 4] } else { (32766 + x + 2 * y).to_u16() }
+            gray.push_u16_le(v)
+            for base in [65535u64, 3, 32770, 65122] {
+                rgba.push_u16_le((65536 + base - x - 2 * y).to_u16())
+            }
+        }
+    }
+    golden(.Gray16le, .Default, wire([
+        "5600679b6264545471f455c91913d2aa32814072e639a6b4993fe85e3b3b5e0f08c5eefdba0ae6d97fab",
+    ])?, wire([
+        "f4c4e235cd1fa37ab34377673dd63dffeaeae8d8952231306503f9f104702420537c893cb560",
+        "acc8068eca22891fc754e232ed9e92140ec228bf50ec211700003e00ebf66a0a",
+    ])?, gray)?
+    let yuv: Vec<u8> = []
+    for p in 0..3 {
+        let width: u64 = if p == 0 { 16 } else { 8 }
+        for y in 0..16 {
+            for x in 0..width {
+                let ramp = (32760 + x + 2 * y + 7 * p).to_u16()
+                yuv.push_u16_le(if std.num.max(x, y) < 2 { edge[y * 2 + x] } else { ramp })
+            }
+        }
+    }
+    golden(.Yuv422p16le, .Custom, wire([
+        "560873ffef01771d0fc516866a1553c5f0d2d8ca82e88bf1c5a74ea3cd41521b75222ead3a76",
+        "692e9dcffbb6cc8c9a300c",
+    ])?, wire([
+        "f451849ac9d1bff387fd310268b01bbf752677e88b535bffe9e1a2ffd363fdfb72e627fdb202035f935cb875",
+        "f23e01c23ffa7e167e0dd08607d4ec03a83f24f95b5a8215d89a31d99100004900f571a30f384063fccc0262",
+        "bb2b43cd00d9009addbfc09cfe8f5927cdf43d9f4e4b1955cbedec7cb7f9e536f663e9b5e03d4e8d00002f00",
+        "75bdf3cd95a45dfcc09e805df2fb31bf4d52bfd06134a9212153a9bfc3757f39c8053bd679553c729f8255a9",
+        "fa44cb04c8190000002f007ed78b570e59737e3c92127ee895ac2d06f1a6a819b55d31ee714d951b0bd2cd2e",
+        "2d9f3cd2e74c16e2f69e8a87621490ea8b9600002f00f72b2f3e",
+    ])?, yuv)?
+    let extended = wire([
+        "56086b8f04f7853ec1d2db039b71cc1d450c647fffdab136d16947f15fa4e4b8eabc9a518def4b0c",
+        "1843abc2c2bc6d295735207942cf772b361bc4fc384820",
+    ])?
+    assert parse_config(extended)?.tables[1].contexts == 7563
+    golden(.Rgba16le, .Custom, extended, wire([
+        "f3bc3ac3550a01ea9efedcfbf0d586b42795033a05f1bc0d556ecff8f40693a4f274d3c3bf8b0fb6",
+        "fca0f7598912cf48f3300bff29fdb9022329800000747debf2bf3d73fa29fc9f032bcb775e7d896d",
+        "018bff3012cd1d856a19e19c868d01cc60e0b74226163f4b40743806808b00006e003f121a45",
+    ])?, rgba)?
+}
+
+priv fn check_split_states(record: [u8]) needs { std.test.Asserts } fails { Error } {
+    let cfg = parse_config(record)?
+    assert cfg.tables.len() == 2
+    assert cfg.tables[0].initial[0] == 100
+    assert cfg.tables[1].initial[0] == 208
+    assert cfg.cols == 2
+    assert cfg.rows == 2
+}
+
+test "four-slice streams apply separate coded initial states for both range coders" {
+    let planar = wire([
+        "5600309c62684081020408102040810204081020408250afa4723fffff0eea167fffffe12d91f388",
+    ])?
+    let packed = wire([
+        "560873ffef01751ec63939c37efdfbf7efdfbf7efdfbf7efdfbf7efe1cf3fcc1affffeed6159",
+        "ffffffdc946e436d98",
+    ])?
+    check_split_states(planar)?
+    check_split_states(packed)?
+    golden(.Yuv420p, .Default, planar, wire([
+        "f9329800da019719a4e31c1a56637021217fb3240a8747d5cf00001900414bb33a3ba64e8001",
+        "4e0300391d0009773377e01942618139930a50cccd0000001b008edfe74c99f8e58000310b71",
+        "bd72355568f6ae7503bf0e82ed3c3904c41d3100001b0083e12bb80fbabb700016a43492e608",
+        "9ed890548d807525c41d085ea6ff444100001b000efa5984",
+    ])?, ramp_420(BLOCK))?
+    let rgb10: Vec<u8> = []
+    for y in 0..16 {
+        for x in 0..16 {
+            for base in [900u64, 301, 20] { rgb10.push_u16_le((base + x + 2 * y).to_u16()) }
+        }
+    }
+    golden(.Rgb10le, .Custom, packed, wire([
+        "f8e61d40e8003deaebe060decc0c1d1fa30d6ab2dd76000016004cbdce8f3be9246d10002a817f11",
+        "c4c9a008581615d5fe630ccb00001600cd9976fc995b0c5b30002c60ea8d87ecda089c1665dd0022",
+        "5e79000016002f77184f104aa9d8520013cb47acc4698303d8c8094936e1438200001600d8ac7f69",
+    ])?, rgb10)?
+}

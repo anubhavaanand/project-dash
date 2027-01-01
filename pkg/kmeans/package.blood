@@ -1,0 +1,6 @@
+/// `kmeans`: Lloyd and mini-batch k-means over row-major `f32`/`f64` samples, pure Blood with no
+/// FFI. Tests live in `*_tests.blood`.
+Package {
+    name: "kmeans"
+    caps: [.Scheduler]
+}

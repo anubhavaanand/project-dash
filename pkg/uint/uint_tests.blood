@@ -1,0 +1,268 @@
+namespace uint
+
+priv const WORD: u64 = std.u64.MAX
+priv const TOP: u64 = 0x8000_0000_0000_0000
+priv const DIVISORS: [u64; 7] = [1, 2, TOP - 1, TOP, TOP + 1, 10_000_000_000_000_000_000, WORD]
+priv const MIX128: U128 = U128 { limbs: [0xfedcba9876543210, 0x0123456789abcdef] }
+priv const MIX256: U256 = U256 {
+    limbs: [0x0123456789abcdef, 0xfedcba9876543210, 0xaaaabbbbccccdddd, 0x9111222233334444]
+}
+
+priv const MIX512: U512 = U512 {
+    limbs: [
+        0x1122334455667788, 0xfe0123456789abcd, 0xdeadbeef12345678, 0x0123456789abcdef,
+        0xaaaaaaaa55555555, 0x7531fdb96420eca8, 0x9000000000000007, 0x81230123cafed00d
+    ]
+}
+
+/// Interpret the public words independently of the conversion and formatting code.
+priv fn magnitude(words: [u64]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    for i in 0..words.len() {
+        acc = acc.shl(64).add(std.bigint.BigInt.from_u64(words[words.len() - 1 - i]))
+    }
+    acc
+}
+
+/// The first unsigned integer that does not fit in this width.
+priv fn modulus(bits: u64) -> std.bigint.BigInt {
+    std.bigint.BigInt.one().shl(bits)
+}
+
+/// Check that each key can be inserted and retrieved independently.
+priv fn distinct_keys<T: std.Hash + std.Eq + std.Clone>(keys: [T]) needs { std.test.Asserts } {
+    let map: Map<T, u64> = Map.new()
+    for i in 0..keys.len() {
+        map.insert(keys[i].clone(), i + 11)
+    }
+    assert map.len() == keys.len()
+    for i in 0..keys.len() {
+        assert map.get_cloned(keys[i]) is .Some(value) && value == i + 11
+    }
+}
+
+test "full-width map keys distinguish changes to the high word" {
+    let near = U128.from_halves(MIX128.high_u64() + 1, MIX128.low_u64())
+    distinct_keys([U128.ZERO, MIX128, near, U128.MAX])
+    let a = U256.from_limbs([WORD, WORD, WORD, 0])
+    let b = U256.from_limbs([0, 0, 0, 1])
+    distinct_keys([U256.ZERO, a, b, U256.MAX])
+    distinct_keys([U512.ZERO, MIX512, MIX512.bit_xor(U512.ONE.shl(511)), U512.MAX])
+}
+
+test "wide pairs preserve their halves and widen with zero high words" {
+    let w = std.u64.Wide {
+        hi: 0x1122334455667788,
+        lo: 0x99aabbccddeeff00,
+    }
+    let a = U128.from_wide(w)
+    assert a.limbs == [w.lo, w.hi]
+    assert a.to_wide().lo == w.lo
+    assert a.to_wide().hi == w.hi
+    assert U256.from_wide(w) == a.to_u256()
+    assert U512.from_wide(w) == a.to_u512()
+    assert a.to_u256() == U256.from_halves(U128.ZERO, a)
+    assert a.to_u512() == U512.from_halves(U256.ZERO, a.to_u256())
+    assert U256.from_u128(a).limbs == [w.lo, w.hi, 0, 0]
+    assert U512.from_u128(a).limbs == [w.lo, w.hi, 0, 0, 0, 0, 0, 0]
+    assert U256.from_u8(0xff).limbs == [255, 0, 0, 0]
+    assert U256.from_u16(0xabcd).limbs == [0xabcd, 0, 0, 0]
+    assert U256.from_u32(0x12345678).limbs == [0x12345678, 0, 0, 0]
+    let b = U256.from_halves(MIX128, a)
+    assert b.limbs == [w.lo, w.hi, MIX128.low_u64(), MIX128.high_u64()]
+    assert b.split() == (MIX128, a)
+    assert b.high_u128() == MIX128
+    assert b.low_u128() == a
+    assert b.to_u512() == U512.from_halves(U256.ZERO, b)
+    assert U512.from_u256(b) == b.to_u512()
+    let c = U512.from_halves(b.bit_not(), b)
+    assert c.split() == (b.bit_not(), b)
+    assert c.low_u256() == b
+    assert c.high_u256() == b.bit_not()
+    assert c.low_u128() == a
+    assert c.low_u64() == w.lo
+    assert a.to_u512().wrapping_mul_u64(7) == a.wrapping_mul_u64(7).to_u512()
+}
+
+test "U256 order and clamp prioritize the highest differing limb" {
+    let a = U256.from_limbs([WORD, WORD, WORD, 0])
+    let b = U256.from_limbs([0, 0, 0, 1])
+    assert std.num.min(a, b) == a
+    assert std.num.max(a, b) == b
+    assert b.min(a) == a
+    assert a.max(b) == b
+    let lo = U256.from_u64(10)
+    let hi = U256.from_u64(20)
+    for (n, want) in [(5u64, 10u64), (15, 15), (25, 20)] {
+        assert U256.from_u64(n).clamp(lo, hi) == U256.from_u64(want)
+        assert std.num.clamp(U256.from_u64(n), lo, hi) == U256.from_u64(want)
+    }
+    for i in 0..4 {
+        let x = MIX256
+        let y = MIX256
+        y.limbs[i] += 1
+        assert x != y
+        assert x.cmp(y) is .Less
+        assert y.cmp(x) is .Greater
+        assert x.cmp(x) is .Equal
+    }
+}
+
+/// Check the wide product and the decimal round trip on the stack.
+@budget(max_heap_allocs: 0)
+priv fn stack256(a: U256, b: U256) -> (U256, U512, u64)
+    needs { std.test.Asserts }
+    fails { std.DivByZero, std.Overflow, std.Malformed }
+{
+    let x = a.wrapping_add(b).wrapping_sub(b)
+    let p = x.mul_wide(b)
+    assert p.div_rem_u256(b)? == (x, U256.ZERO)
+    let mask = b.shl(65).bit_xor(b.shr(17))
+    let unpacked = U256.from_be_bytes(x.bit_xor(mask).to_be_bytes()).bit_xor(mask)
+    let buf: [u8; 78] = [0; 78]
+    let n = unpacked.format_dec_into(mut buf)?
+    (U256.parse_bytes_radix(buf[..n], 10)?, p, n)
+}
+
+/// Include a two-word divisor and a square whose root needs denormalization.
+@budget(max_heap_allocs: 0)
+priv fn stack_pipeline(a: U256, b: U256) -> (U256, U512, u64)
+    needs { std.test.Asserts }
+    fails { std.DivByZero, std.Overflow, std.Malformed }
+{
+    let (parsed, p, n) = stack256(a, b)?
+    let d = b.low_u128()
+    let t = a.high_u128()
+    let fused = t.mul_add_wide(d, U128.ONE)
+    assert fused.div_rem_u128(d)? == (t, U128.ONE)
+    assert t.div_rem(d)? == (U128.from_u64(2), U128.from_halves(1, 5))
+    assert t.isqrt() == U128.from_u64(0xc0b5c0babc087eaa)
+    assert p.div_rem(b.to_u512())? == (a.to_u512(), U512.ZERO)
+    assert b.mul_wide(b).isqrt() == b.to_u512()
+    let hbuf: [u8; 128] = [0; 128]
+    let n128 = t.format_hex_into(mut hbuf)?
+    assert U128.parse_bytes_radix(hbuf[..n128], 16)? == t
+    assert t.format_hex_into(mut hbuf, .Upper)? == n128
+    assert U128.parse_bytes_radix(hbuf[..n128], 16)? == t
+    let n256 = parsed.format_hex_into(mut hbuf, .Lower)?
+    assert U256.parse_bytes_radix(hbuf[..n256], 16)? == parsed
+    assert parsed.format_hex_into(mut hbuf, .Upper)? == n256
+    assert U256.parse_bytes_radix(hbuf[..n256], 16)? == parsed
+    let n512 = p.format_hex_into(mut hbuf)?
+    assert U512.parse_bytes_radix(hbuf[..n512], 16)? == p
+    assert p.format_hex_into(mut hbuf, .Upper)? == n512
+    assert U512.parse_bytes_radix(hbuf[..n512], 16)? == p
+    assert U128.parse_bytes_radix(t.to_hex_bytes(), 16)? == t
+    assert U256.parse_bytes_radix(parsed.to_hex_bytes(.Lower), 16)? == parsed
+    assert U512.parse_bytes_radix(p.to_hex_bytes(.Upper), 16)? == p
+    (parsed, p, n)
+}
+
+test "arithmetic and codec pipeline stays on the stack" {
+    let b = MIX256.bit_xor(U256.ONE.shl(155))
+    assert stack256(MIX256, b)? == (MIX256, MIX256.mul_wide(b), 77)
+    let d = MIX256.high_u128().wrapping_sub(U128.from_halves(1, 5)).shr(1)
+    let smaller = U256.from_halves(MIX128, d)
+    assert stack_pipeline(MIX256, smaller)? == (MIX256, MIX256.mul_wide(smaller), 77)
+}
+
+@derive(Copy, Eq)
+priv enum DivisionOutcome {
+    Quotient
+    TooLarge
+    ZeroDivisor
+}
+
+/// Distinguish an oversized U128 quotient from a zero divisor.
+priv fn division128(n: U256, d: U128) -> DivisionOutcome {
+    try {
+        let _ = n.div_rem_u128(d)?
+        DivisionOutcome.Quotient
+    } catch {
+        std.Overflow {} => .TooLarge
+        std.DivByZero {} => .ZeroDivisor
+    }
+}
+
+/// Distinguish an oversized U256 quotient from a zero divisor.
+priv fn division256(n: U512, d: U256) -> DivisionOutcome {
+    try {
+        let _ = n.div_rem_u256(d)?
+        DivisionOutcome.Quotient
+    } catch {
+        std.Overflow {} => .TooLarge
+        std.DivByZero {} => .ZeroDivisor
+    }
+}
+
+/// Compare checked results with the exact value or the operation's overflow fallback.
+priv fn check_limit<T: std.Eq + std.Copy>(
+    move checked: Result<T, std.Overflow>, actual: T, bound: T, expected: Option<T>
+) needs { std.test.Asserts } {
+    if expected is .Some(exact) {
+        assert checked is .Ok(value) && value == exact
+        assert actual == exact
+    } else {
+        assert checked is .Err(std.Overflow)
+        assert actual == bound
+    }
+}
+
+/// Reconstruct the full multiply-add result from its low words and carry.
+priv fn check_scalar_product(words: [u64], b: u64, c: u64, low: [u64], high: u64)
+    needs { std.test.Asserts }
+{
+    let product = magnitude(words).mul(std.bigint.BigInt.from_u64(b))
+    let full = product.add(std.bigint.BigInt.from_u64(c))
+    assert full == magnitude([high]).shl(words.len() * 64).add(magnitude(low))
+}
+
+/// Populate the low words of a zeroed operand, cycling through all active lengths.
+priv fn sample_limbs(mut rng: std.rand.Rng, mut words: [u64], i: u64) requires words.len() > 0 {
+    for j in 0..(1 + i % words.len()) {
+        words[j] = rng.next()
+    }
+}
+
+/// Check both shift directions against unbounded integers.
+priv fn check_shifts(words: [u64], n: u64, left: [u64], right: [u64])
+    needs { std.test.Asserts }
+{
+    let x = magnitude(words)
+    let shifted = x.shl(n)
+    for i in 0..words.len() {
+        assert left[i] == shifted.shr(64 * i).to_u64_wrapping()
+        assert right[i] == x.shr(64 * i + n).to_u64_wrapping()
+    }
+}
+
+/// Compare both byte orders for words with most significant byte 0x01 and least significant 0x88.
+priv fn check_endian(words: [u64], be: [u8], le: [u8]) needs { std.test.Asserts } {
+    assert be[0] == 1
+    assert be[be.len() - 1] == 0x88
+    assert le[0] == 0x88
+    assert le[le.len() - 1] == 1
+    for i in 0..le.len() {
+        let byte = (words[i / 8] >> (8 * (i % 8))) & 255
+        assert le[i].to_u64() == byte
+        assert be[be.len() - i - 1].to_u64() == byte
+    }
+}
+
+/// Both orders must leave a short buffer untouched and fill an exact one, even on reuse.
+priv fn check_writes(
+    n: u64, be: [u8], le: [u8],
+    big: (mut [u8]) -> Result<u64, std.Overflow>,
+    little: (mut [u8]) -> Result<u64, std.Overflow>
+) needs { std.test.Asserts } {
+    let buf: [u8; 64] = [0xaa; 64]
+    assert big(mut buf[..n - 1]) is .Err(std.Overflow)
+    assert buf == [0xaa; 64]
+    assert little(mut buf[..n - 1]) is .Err(std.Overflow)
+    assert buf == [0xaa; 64]
+    std.slice.fill(mut buf, 0)
+    assert big(mut buf[..n]) is .Ok(count) && count == n
+    assert std.bytes.eq(buf[..n], be)
+    assert little(mut buf[..n]) is .Ok(count) && count == n
+    assert std.bytes.eq(buf[..n], le)
+}

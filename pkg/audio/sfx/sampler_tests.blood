@@ -1,0 +1,233 @@
+/// Unit tests for `pkg/audio/sfx/sampler.blood` and the zero-rate guard in `sfx_cue`.
+namespace audio.sfx
+
+priv fn sampler_chan_peak(tr: Track, f0: u64, f1: u64, ch: u64) -> f32 {
+    let pk: f32 = 0.0
+    for f in f0..f1 {
+        let v = tr.samples[f * 2u64 + ch].abs()
+        if v > pk { pk = v }
+    }
+    pk
+}
+
+priv fn render_sample(clip: audio.Buffer, dur_ms: f64, pan: f32, pitch: f64) -> Track {
+    let tr = Track.new(audio.ms_to_ns(dur_ms), 48000)
+    tr.sample(clip, 0, 0.0, pan, pitch)
+    tr
+}
+
+/// 2400-frame silent pre-roll followed by a decaying stereo burst; keeps `sample_rate: 0` verbatim.
+priv fn sampler_burst_clip(sample_rate: u32) -> audio.Buffer {
+    let samples: Vec<f32> = Vec.filled(9600, 0.0)
+    for f in 2400..2600 {
+        let v = (0.8 * std.f64.exp(-(f - 2400).to_f64() / 40.0)).to_f32()
+        samples[f * 2] = v
+        samples[f * 2 + 1] = v
+    }
+    audio.Buffer { sample_rate, samples: move samples }
+}
+
+test "sfx.sampler: sample places pitched, panned, edge-faded audio accurately" {
+    let clip = synth_sine_stereo(48000u32, 0.1, 1000.0, 0.5)
+    assert clip.samples.len() == 9600u64
+    let tr = Track.new(1_000_000_000u64, 48000u32)
+    tr.sample(clip, 250_000_000u64, -6.0, 0.0, 1.0)
+    assert sampler_chan_peak(tr, 0u64, 12000u64, 0u64) == 0.0
+    assert sampler_chan_peak(tr, 12000u64, 12001u64, 0u64).to_f64() < 0.01
+    let body = sampler_chan_peak(tr, 12300u64, 16500u64, 0u64)
+    assert body > 0.24 && body < 0.26
+    assert sampler_chan_peak(tr, 16801u64, 48000u64, 0u64) == 0.0
+    assert sampler_chan_peak(tr, 12000u64, 12020u64, 0u64) < sampler_chan_peak(tr, 12120u64, 12144u64, 0u64)
+
+    let tr2 = render_sample(clip, 1000.0, 0.0, 2.0)
+    assert sampler_chan_peak(tr2, 100u64, 2300u64, 0u64) > 0.45
+    assert sampler_chan_peak(tr2, 2401u64, 48000u64, 0u64) == 0.0
+
+    let tr3 = render_sample(clip, 1000.0, -1.0, 1.0)
+    assert sampler_chan_peak(tr3, 0u64, 48000u64, 1u64) < 0.000001
+    assert sampler_chan_peak(tr3, 300u64, 4500u64, 0u64) > 0.69
+
+    tr.sample(clip, 2_000_000_000u64, 0.0, 0.0, 1.0)
+    assert peak_all(tr) <= 1.0
+}
+
+test "sfx.sampler: sample_hit aligns detected transient scaled by pitch" {
+    let clip = sampler_burst_clip(48000)
+    let tr = Track.new(audio.ms_to_ns(500.0), 48000u32)
+    tr.sample_hit(clip, audio.ms_to_ns(200.0), 0.0, 0.0, 2.0)
+    let (pk, at) = peak_range(tr, 0u64, tr.frames())
+    assert pk > 0.4
+    // Target is 200 ms = frame 9600; onset at 50 ms scaled by pitch 2.0 shifts start to 175 ms.
+    let diff = if at > 9600u64 { at - 9600u64 } else { 9600u64 - at }
+    assert diff <= 4u64
+
+    // Pre-roll (50 ms) longer than hit_ns skips ahead and keeps the original edge fade at 0.
+    for (hit_ns, want_at) in [(audio.ms_to_ns(10.0), 480u64), (0u64, 0u64)] {
+        let hit_tr = Track.new(audio.ms_to_ns(500.0), 48000)
+        hit_tr.sample_hit(clip, hit_ns, 0.0, 0.0, 1.0)
+        let (hpk, hat) = peak_range(hit_tr, 0, hit_tr.frames())
+        std.test.assert_msg(hpk > 0.79 && hat == want_at, "hit_ns=$hit_ns")
+    }
+}
+
+test "sfx.sampler: sample_hit inherits track rate for zero-rate clip onset at hit zero" {
+    let zero_tr = Track.new(audio.ms_to_ns(100.0), 96000u32)
+    let ref_tr = Track.new(audio.ms_to_ns(100.0), 96000u32)
+    zero_tr.sample_hit(sampler_burst_clip(0), 0, 0.0, 0.0, 1.0)
+    ref_tr.sample_hit(sampler_burst_clip(96000), 0, 0.0, 0.0, 1.0)
+    let (pk, at) = peak_range(zero_tr, 0u64, zero_tr.frames())
+    assert pk > 0.79 && at == 0u64 && zero_tr.samples == ref_tr.samples
+}
+
+test "sample_hit detects and resamples only the selected hit at a different pitch and rate" {
+    let clip = audio.Buffer { sample_rate: 24000, samples: Vec.filled(2400, 1.0) }
+    // A quiet hit 5 ms into the selection, surrounded by louder material on both sides.
+    for i in 480..1920 { clip.samples[i] = 0.0 }
+    clip.samples[720] = 0.05
+    let cut = audio.Buffer { sample_rate: 24000, samples: clip.samples.slice(480, 1920) }
+    let options = Track.SampleOptions { src_in_ns: 10_000_000, src_out_ns: .Some(40_000_000) }
+    for (hit, frame) in [(15_000_000u64, 720u64), (0u64, 0u64)] {
+        let actual = Track.new(60_000_000, 48000)
+        let expected = Track.new(60_000_000, 48000)
+        actual.sample_hit(clip, hit, 0.0, 0.0, 1.5, options)
+        expected.sample_hit(cut, hit, 0.0, 0.0, 1.5)
+        let (peak, at) = peak_range(actual, 0, actual.frames())
+        assert at == frame
+        assert peak > 0.049
+        assert actual.samples == expected.samples
+    }
+}
+
+test "sample_hit rounds and clamps source bounds at the inherited rate and preserves clipped fades" {
+    let clip = audio.Buffer { sample_rate: 0, samples: Vec.filled(960, 0.5) }
+    let tr = Track.new(10_000_000, 48000)
+    for options in [
+        Track.SampleOptions { src_in_ns: std.u64.MAX },
+        Track.SampleOptions { src_out_ns: .Some(0) },
+        Track.SampleOptions { src_in_ns: 5_000_000, src_out_ns: .Some(4_000_000) },
+        Track.SampleOptions { src_out_ns: .Some(20_833) },
+    ] {
+        tr.sample_hit(clip, 0, 0.0, 0.0, 1.0, options)
+    }
+    assert peak_all(tr) == 0.0
+    let options = Track.SampleOptions {
+        src_in_ns: 5_000_000, src_out_ns: .Some(std.u64.MAX), fade_in_ms: 0.0, fade_out_ms: 2.0
+    }
+    tr.sample_hit(clip, 0, 0.0, 0.0, 1.0, options)
+    assert tr.samples[0] > 0.49
+    assert tr.samples[478] < 0.001
+    assert sampler_chan_peak(tr, 240, 480, 0) == 0.0
+    let short = Track.new(4_000_000, 48000)
+    short.sample_hit(clip, 0, 0.0, 0.0, 1.0, Track.SampleOptions { src_out_ns: .None, ..options })
+    assert short.samples == tr.samples.slice(0, short.samples.len())
+    let reverse = Track.new(10_000_000, 48000)
+    reverse.sample_hit(clip, 0, 0.0, 0.0, 1.0, Track.SampleOptions {
+        src_out_ns: .Some(5_000_000), fade_in_ms: 2.0, fade_out_ms: 0.0
+    })
+    assert reverse.samples[0] < 0.001
+    assert reverse.samples[478] > 0.49
+    assert reverse.samples[480] == 0.0
+}
+
+test "sfx.sampler: pitch 2.2 bandlimits above-Nyquist content without aliasing" {
+    let hi_clip = synth_sine_stereo(48000u32, 0.15, 16000.0, 0.5)
+    let tr = render_sample(hi_clip, 150.0, 0.0, 2.2)
+    assert all_finite(tr)
+    // Interior well clear of the 3 ms edge fades and sinc filter startup.
+    assert sampler_chan_peak(tr, 300, 2800, 0) < 0.001
+
+    let lo_clip = synth_sine_stereo(48000u32, 0.15, 4000.0, 0.5)
+    let tr_lo = render_sample(lo_clip, 150.0, 0.0, 2.2)
+    assert sampler_chan_peak(tr_lo, 300u64, 2800u64, 0u64) > 0.48
+}
+
+test "sfx.sampler: bad inputs, zero track rate, pan clamp, EOF, and dirty samples stay safe" {
+    let clip = synth_sine_stereo(48000u32, 0.05, 1000.0, 0.5)
+    let tr = Track.new(audio.ms_to_ns(100.0), 48000u32)
+    let seed0 = tr.rng
+    for bad in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        tr.sample(clip, 0u64, bad, 0.0, 1.0)
+        tr.sample(clip, 0u64, 0.0, 0.0, bad)
+        tr.sample_hit(clip, audio.ms_to_ns(50.0), 0.0, 0.0, bad)
+    }
+    for bad_p in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        tr.sample(clip, 0u64, 0.0, bad_p, 1.0)
+    }
+    for p in [0.0f64, -1.0, 0.01, 1.0e308] {
+        tr.sample(clip, 0u64, 0.0, 0.0, p)
+    }
+    tr.sample(clip, 0u64, 10000.0, 0.0, 1.0)
+    tr.sample(clip, 0u64, -10000.0, 0.0, 1.0)
+    tr.sample(audio.Buffer { sample_rate: 48000u32, samples: [] }, 0u64, 0.0, 0.0, 1.0)
+    tr.sample(audio.Buffer { sample_rate: 48000u32, samples: [0.5] }, 0u64, 0.0, 0.0, 1.0)
+    tr.sample(audio.Buffer { sample_rate: 48000u32, samples: [0.5, -0.5] }, 0u64, 0.0, 0.0, 1.0)
+    for at in [audio.ms_to_ns(100.0), audio.ms_to_ns(200.0), std.u64.MAX] {
+        tr.sample(clip, at, 0.0, 0.0, 1.0)
+    }
+    assert tr.rng == seed0 && peak_all(tr) == 0.0
+
+    let zsr = Track { sample_rate: 0u32, samples: Vec.filled(32u64, 0.0), rng: 7u64 }
+    let zclip = audio.Buffer { sample_rate: 0u32, samples: Vec.filled(16u64, 0.5) }
+    zsr.sample(clip, 0u64, 0.0, 0.0, 1.0)
+    zsr.sample(zclip, 0u64, 0.0, 0.0, 1.0)
+    zsr.sample_hit(clip, 1000u64, 0.0, 0.0, 1.0)
+    let cue = sfx_cue(zsr, 100_000_000u64, 50.0)
+    assert cue.start == 0u64 && cue.want == 0u64 && cue.len == 0u64
+    zsr.tap(0u64, 440.0, 1.0, 20.0, 0.0, 0.0, 0.5)
+    assert zsr.rng == 7u64 && peak_all(zsr) == 0.0
+
+    let hi_eof = Track { sample_rate: std.u32.MAX, samples: Vec.filled(16u64, 0.0), rng: 9u64 }
+    hi_eof.sample(clip, std.u64.MAX, 0.0, 0.0, 1.0)
+    assert hi_eof.rng == 9u64 && peak_all(hi_eof) == 0.0
+
+    // Zero-rate clip inherits the track's sample rate.
+    let ref_clip = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(16u64, 0.5) }
+    let zc_tr = render_sample(zclip, 10.0, 0.0, 1.0)
+    let ref_tr = render_sample(ref_clip, 10.0, 0.0, 1.0)
+    assert peak_all(zc_tr) > 0.0 && zc_tr.samples == ref_tr.samples
+
+    // Extreme finite pan clamps to [-1, 1], and clips past EOF truncate without changing prefix.
+    for (want_pan, raw_pan) in [(-1.0f32, -3.0e38f32), (1.0f32, 3.0e38f32)] {
+        let want = render_sample(clip, 20.0, want_pan, 1.0)
+        let got = render_sample(clip, 20.0, raw_pan, 1.0)
+        std.test.assert_msg(got.samples == want.samples, "pan clamp $raw_pan")
+    }
+
+    let short_tr = Track.new(audio.ms_to_ns(20.0), 48000u32)
+    let full_tr = Track.new(audio.ms_to_ns(100.0), 48000u32)
+    short_tr.sample(clip, audio.ms_to_ns(10.0), 0.0, 0.0, 1.0)
+    full_tr.sample(clip, audio.ms_to_ns(10.0), 0.0, 0.0, 1.0)
+    for i in 0..short_tr.samples.len() {
+        assert std.f32.is_finite(short_tr.samples[i]) && short_tr.samples[i] == full_tr.samples[i]
+    }
+
+    // Extreme finite parameters, wide rate ratios, and non-finite source samples stay finite.
+    let dirty = audio.Buffer {
+        sample_rate: 48000u32
+        samples: [std.f32.NAN, 0.5, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.5, -0.5]
+    }
+    let safe = Track.new(audio.ms_to_ns(10.0), 48000u32)
+    safe.sample(dirty, 0u64, 0.0, 0.0, 1.0)
+    safe.sample(clip, 0u64, 800.0, 0.0, 1.0)
+    safe.sample(clip, 0u64, 0.0, 0.0, 1.0e20)
+    assert all_finite(safe)
+
+    let hi_sr = Track { sample_rate: std.u32.MAX, samples: Vec.filled(64u64, 0.0), rng: 13u64 }
+    let lo_clip = audio.Buffer { sample_rate: 1u32, samples: Vec.filled(16u64, 0.25) }
+    hi_sr.sample(lo_clip, 0u64, 0.0, 0.0, 0.011)
+    assert all_finite(hi_sr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_sampler_zero_alloc(mut tr: Track, clip: audio.Buffer) -> bool {
+    tr.sample(clip, 0, -6.0, -0.25, 1.0)
+    tr.sample_hit(clip, 20_000_000, -6.0, 0.25, 1.25)
+    tr.sample_hit(clip, 0, 0.0, 0.0, 1.0, Track.SampleOptions { src_in_ns: 1_000_000 })
+    all_finite(tr) && peak_all(tr) > 0.0
+}
+
+test "sfx.sampler: entry points perform zero heap allocations" {
+    let clip = synth_sine_stereo(48000, 0.02, 1000.0, 0.5)
+    let tr = Track.new(audio.ms_to_ns(50.0), 48000)
+    assert exercise_sampler_zero_alloc(mut tr, clip)
+}

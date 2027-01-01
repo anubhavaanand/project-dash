@@ -1,0 +1,417 @@
+namespace flac
+
+priv fn encoded_subframe(samples: [i32], depth: u64) -> Vec<u8>
+    needs { std.test.Asserts } fails { Error }
+{
+    let n = samples.len()
+    let errors = Vec.filled(n, 0u32)
+    let alt = Vec.filled(n, 0u32)
+    let stage: [u8; 16384] = [0; 16384]
+    let w = bit_writer()
+    write_subframe_into(mut w, samples, depth, mut errors, mut alt, mut stage)
+    let end = w.bytes.len() * 8 + w.used
+    pad_byte(mut w)
+    let values = Vec.filled(n, 0i64)
+    let b = Bits {}
+    read_subframe(mut b, w.bytes, depth, mut values)?
+    assert b.pos == end
+    for i in 0..n { assert values[i] == samples[i].to_i64() }
+    w.bytes
+}
+
+test "constant, ramp and tiny Rice blocks pin subframe tags and wire size" {
+    let positive = encoded_subframe([1000; 48], 16)?
+    assert positive.len() == 3
+    assert std.bytes.eq(positive, [0, 3, 232])
+    let negative = encoded_subframe([-1000; 16], 16)?
+    assert std.bytes.eq(negative, [0, 252, 24])
+    let ramp: [i32; 64] = [0; 64]
+    for i in 0..64 { ramp[i] = 4 * i.to_i32() - 60 }
+    let linear = encoded_subframe(ramp, 16)?
+    assert linear.len() < 16
+    assert linear[0] >> 1 == 10
+    let tiny = encoded_subframe([0, 1, -1, 1], 16)?
+    assert std.bytes.eq(tiny, [0x10, 0, 0x25, 0x20])
+}
+
+test "short signed blocks round-trip and high entropy selects verbatim" {
+    encoded_subframe([-32768, 32767], 16)?
+    encoded_subframe([32767, -32768, 32767, -32768], 16)?
+    encoded_subframe([0, -1, 1, -2, 2], 16)?
+    let edge = [-16777216i32, 16777215, -16777215, 16777214, 0, -16777216, 16777215, 1]
+    encoded_subframe(edge, 25)?
+    let samples: [i32; 64] = [0; 64]
+    let r = std.rand.seeded(947)
+    for i in 0..64 {
+        let x = 16385 + 2 * r.below(8192).to_i32()
+        samples[i] = if i % 2 == 0 { x } else { -x }
+    }
+    let bytes = encoded_subframe(samples, 16)?
+    assert bytes[0] == 2
+    assert bytes.len() == 129
+}
+
+test "partition counts are maximal legal powers of two over the full block range" {
+    for n in 1..4097 {
+        let parts = partition_count(n)
+        assert parts >= 1
+        assert parts <= 32
+        assert (parts & (parts - 1)) == 0
+        assert n % parts == 0
+        if parts > 1 { assert n / parts >= 16 }
+        if parts < 32 { assert n % (parts * 2) != 0 || n / (parts * 2) < 16 }
+    }
+    for (n, count) in [
+        (2u64, 1u64), (3, 1), (127, 1), (128, 8), (129, 1),
+        (132, 4), (256, 16), (264, 8), (4096, 32),
+    ] {
+        assert partition_count(n) == count
+    }
+}
+
+test "fixed sums preserve prediction history across Rice partitions" {
+    let pattern = [-16777216i32, 16777215, -1, 0, 16, 1234, -789, 77777, -1000000]
+    let samples: [i32; 4096] = [0; 4096]
+    let shifted: [i32; 4096] = [0; 4096]
+    let sums: [[u64; 5]; 32] = [[0; 5]; 32]
+    for wasted in [0u64, 1, 24] {
+        for i in 0..4096 {
+            let x = pattern[i % 9]
+            shifted[i] = x >> wasted.to_i32()
+            samples[i] = shifted[i] << wasted.to_i32()
+        }
+        for n in [1u64, 2, 3, 4, 5, 15, 16, 31, 32, 33, 48, 64, 128, 256, 512, 4096] {
+            let parts = partition_count(n)
+            fixed_sums(samples[..n], wasted, mut sums[..parts])
+            let size = n / parts
+            for part in 0..parts {
+                for order in 0..5 {
+                    let total = 0u64
+                    for i in (part * size)..((part + 1) * size) {
+                        if i >= order {
+                            let diff = shifted[i] - fixed_prediction_i32(shifted, i, order)
+                            total += fold_residual(diff.to_i64())
+                        }
+                    }
+                    assert sums[part][order] == total
+                }
+            }
+        }
+    }
+}
+
+test "quadratic blocks pay three warm-ups and one bit per zero third difference" {
+    let samples: [i32; 4096] = [0; 4096]
+    for i in 0..4096 {
+        let x = i.to_i32() - 2048
+        samples[i] = 2 * x * x
+    }
+    for n in [256u64, 512, 4096] {
+        let codes: [u32; 4096] = [99; 4096]
+        let plan = initial_plan_depth(samples[..n], 24, 25, 1, .None, mut codes[..n])
+        assert plan.prediction is .Fixed(3)
+        assert plan.partition_order == 0
+        assert plan.rice[0] == 0
+        assert plan.bits == 3 * 24 + 6 + 4 + (n - 3)
+        for i in 3..n { assert codes[i] == 0 }
+    }
+    for i in 0..4096 { samples[i] /= 2 }
+    let raw = encoded_subframe(samples, 24)?
+    assert raw[0] == 22
+    assert raw.len() < 530
+}
+
+test "isolated outliers and sustained noise choose distinct Rice plans" {
+    let samples: [i32; 4096] = [0; 4096]
+    samples[733] = -8388607
+    let impulse = encoded_subframe(samples, 24)?
+    assert impulse[0] == 16
+    samples[733] = 0
+    let rng = std.rand.seeded(211)
+    for i in 2048..4096 { samples[i] = rng.below(2097152).to_i32() - 1048576 }
+    let errors: [u32; 4096] = [0; 4096]
+    let alt: [u32; 4096] = [0; 4096]
+    let (plan, other) = choose_plan_into(samples, 24, 24, 0, mut errors, mut alt)
+    assert !other
+    assert plan.partition_order > 0
+    assert plan.parameter_bits == 5
+    assert plan.rice[0] == 0
+    assert plan.rice[(1u64 << plan.partition_order) - 1] >= 15
+    assert encoded_subframe(samples, 24)?.len() < samples.len() * 3
+}
+
+priv const WAVE_8: [i32; 8] = [0, 8, 11, 6, -2, -9, -10, -4]
+priv const WAVE_12: [i32; 12] = [8, 3, -15, 18, 7, 4, -10, -2, 12, -5, 13, -17]
+
+test "periodic signals cross the LPC cutoff and reward the longer fit" {
+    let samples: [i32; 4096] = [0; 4096]
+    for i in 0..4096 { samples[i] = WAVE_8[i % 8] * 8 }
+    let short = encoded_subframe(samples[..127], 16)?
+    assert short[0] >> 1 < 32
+    for n in [128u64, 133] {
+        let raw = encoded_subframe(samples[..n], 16)?
+        assert raw[0] == 79
+    }
+    let full = encoded_subframe(samples, 16)?
+    assert full[0] == 87
+    assert full.len() < 1000
+    for i in 0..4096 { samples[i] = WAVE_12[i % 12] * 16 }
+    for n in [133u64, 4096] {
+        let raw = encoded_subframe(samples[..n], 16)?
+        assert raw[0] == 87
+    }
+}
+
+test "exact Rice cost removes each remainder carry without narrowing a full-block sum" {
+    let filter = Filter { order: 8, shift: 0, coeffs: [0; 12] }
+    let codes: [u32; 32] = [3; 32]
+    for i in 16..32 { codes[i] = 131071 }
+    let sums: [u64; 2] = [8 * 3, 16 * 131071]
+    let plan = Plan { bits: std.u64.MAX }
+    consider(mut plan, .Linear(filter), 32, 24, mut sums)
+    assert plan.partition_order == 1
+    assert plan.parameter_bits == 5
+    assert plan.rice[0] == 1
+    assert plan.rice[1] == 16
+    let exact = exact_bits(plan, codes)
+    assert exact == 8 * 24 + 9 + 8 * 15 + 6 + 10 + 8 * 3 + 16 * 18
+    assert plan.bits == exact + 4 + 15
+    for k in [20u64, 21, 30] {
+        let value = (2u64 << k) - 1
+        let all: [u32; 4096] = [value.to_u32(); 4096]
+        let parts: [u64; 32] = [value * 128; 32]
+        let full = Plan { bits: std.u64.MAX }
+        consider(mut full, .Fixed(0), 4096, 25, mut parts)
+        assert full.partition_order == 0
+        assert full.rice[0].to_u64() == k
+        assert full.parameter_bits == 5
+        assert exact_bits(full, all) == 6 + 5 + 4096 * (k + 2)
+    }
+}
+
+test "parabolic autocorrelation preserves overlap across two chunks and a tail" {
+    let samples: [i32; 517] = [0; 517]
+    let window: [f64; 517] = [0.0; 517]
+    for i in 0..517 {
+        samples[i] = (i % 19).to_i32() - 9
+        window[i] = samples[i].to_f64() * (i * (516 - i)).to_f64()
+    }
+    let corr = autocorrelation(samples)
+    for lag in 0..13 {
+        let expected = 0.0
+        for i in lag..517 { expected += window[i] * window[i - lag] }
+        assert corr[lag] == expected
+    }
+}
+
+test "LPC filtering checks the full residual before folding and floors negative products" {
+    let f = Filter { order: 12, shift: 0, coeffs: [0; 12] }
+    f.coeffs[11] = 16383
+    let folded: [u32; 128] = [0; 128]
+    for wasted in [0u64, 2] {
+        for sign in [-1i32, 1] {
+            let step = sign * (1i32 << wasted.to_i32())
+            let s: [i32; 14] = [0; 14]
+            s[1] = -131072 * step
+            s[13] = 131071 * step
+            assert filter_block_depth(f, s, 24, wasted, mut folded)
+            assert folded[13].to_u64() == fold_residual(sign.to_i64() * 2147483647)
+            for _ in 0..2 {
+                s[13] += step
+                assert !filter_block_depth(f, s, 24, wasted, mut folded)
+            }
+        }
+    }
+    let values: [i32; 128] = [0; 128]
+    values[0] = -524288
+    f.coeffs[11] = 8192
+    let plan = Plan { bits: 128 * 24 }
+    consider_linear_depth(mut plan, f, values, 24, 24, 0, mut folded)
+    assert plan.prediction is .Verbatim
+    assert plan.bits == 128 * 24
+    f.coeffs[11] = 0
+    f.coeffs[0] = 3
+    f.shift = 1
+    values[0] = 0
+    values[11] = -12
+    values[12] = -20
+    for depth in [16u64, 24] {
+        folded[12] = 77
+        assert filter_block_depth(f, values[..13], depth, 2, mut folded)
+        assert folded[12] == 0
+    }
+}
+
+test "eight-tap quantization accepts the exact norm cap at the largest legal scale" {
+    assert LPC_PRECISION == 15
+    let taps: [f64; 8] = [15.75; 8]
+    let assert .Some(filter) = quantize(taps)
+    assert filter.shift == 10
+    for i in 0..8 { assert filter.coeffs[i] == 16128 }
+    taps[7] += 1.0 / 1024.0
+    assert quantize(taps) is .None
+    assert quantize([16.0; 8]) is .None
+}
+
+test "an overflowing long chirp fit leaves the eight-tap candidate intact" {
+    let samples: [i32; 4096] = [0; 4096]
+    for i in 0..4086 {
+        let phase = (i * i).to_f64() / 4096.0
+        samples[i] = (phase.cos() * 16000000.0).to_i32()
+    }
+    for i in 4086..4096 { samples[i] = if i % 2 == 0 { -16777215 } else { 16777215 } }
+    let assert .Some(f) = fit(samples).long
+    let folded: [u32; 4096] = [0; 4096]
+    assert !filter_block_depth(f, samples, 25, 0, mut folded)
+    let raw = encoded_subframe(samples, 25)?
+    assert raw[0] == 78
+}
+
+test "a high-norm twelve-tap fit compresses smoothed noise by cancellation" {
+    let rng = std.rand.seeded(39)
+    let samples: [i32; 4107] = [0; 4107]
+    for i in 0..4107 { samples[i] = rng.below(16777216).to_i32() - 8388608 }
+    // Eleven adjacent averages give a twelve-term binomial smoothing kernel.
+    for pass in 0..11 {
+        for i in 0..(4106 - pass) { samples[i] = (samples[i] + samples[i + 1]) >> 1 }
+    }
+    let assert .Some(f) = fit(samples[..4096]).long
+    let norm = 0u64
+    for c in f.coeffs { norm += c.to_i64().unsigned_abs() }
+    assert norm > (126u64 << f.shift.to_u64())
+    let raw = encoded_subframe(samples[..4096], 24)?
+    assert raw[0] == 86
+}
+
+test "large legal linear residuals use Rice2 parameter 30 instead of escape" {
+    let f = Filter { order: 8, shift: 0, coeffs: [0; 12] }
+    f.coeffs[0] = 126
+    let s: [i32; 4096] = [0; 4096]
+    for i in 0..128 { s[i] = if i % 2 == 0 { -16777216 } else { 16777215 } }
+    let codes: [u32; 4096] = [0; 4096]
+    assert filter_block_depth(f, s, 25, 0, mut codes)
+    assert codes[8].to_u64() == fold_residual(-16777216 - 126 * 16777215)
+    assert codes[9].to_u64() == fold_residual(16777215 + 126 * 16777216)
+    let plan = Plan { bits: 4096 * 25 }
+    consider_linear_depth(mut plan, f, s, 25, 25, 0, mut codes)
+    assert plan.prediction is .Linear(_)
+    assert plan.parameter_bits == 5
+    assert plan.rice[0] == 30
+    assert check_partition(codes[8..128], 30, 0)? == 120 * 34
+}
+
+test "gated tones stay compact across partition edges and separated bursts" {
+    let tone = [7000000i32, 5663119, 2163119, -2163119, -5663119,
+        -7000000, -5663119, -2163119, 2163119, 5663119]
+    for stop in [127u64, 128] {
+        let s: [i32; 4096] = [0; 4096]
+        for block in 0..16 {
+            let end = block * 256 + stop
+            for i in (end - 64)..end { s[i] = tone[i % 10] }
+        }
+        let raw = encoded_subframe(s, 24)?
+        assert raw.len() < 7000
+    }
+    let bursts: [i32; 4096] = [0; 4096]
+    for start in [0u64, 256, 512] {
+        for i in start..(start + 128) { bursts[i] = tone[i % 10] }
+    }
+    let raw = encoded_subframe(bursts, 24)?
+    assert raw.len() < 1800
+}
+
+test "localized bursts retain low-order predictors and short tail partitions" {
+    for tag in [18u8, 20] {
+        let s: [i32; 4096] = [501; 4096]
+        if tag == 20 {
+            for i in 0..4096 { s[i] = i.to_i32() - 2048 }
+        }
+        for i in 1984..2112 { s[i] += if i % 2 == 0 { 25000 } else { -25000 } }
+        let raw = encoded_subframe(s, 16)?
+        assert raw[0] == tag
+        assert raw.len() < 1200
+    }
+    let tail: [i32; 128] = [0; 128]
+    let rng = std.rand.seeded(71)
+    for i in 116..128 { tail[i] = rng.below(16777216).to_i32() - 8388608 }
+    let raw = encoded_subframe(tail, 24)?
+    assert raw.len() < 96
+}
+
+priv fn compare_filter(f: Filter, s: [i32], depth: u64, wasted: u64)
+    needs { std.test.Asserts }
+{
+    let fast: [u32; 4096] = [99; 4096]
+    let wide: [u32; 4096] = [111; 4096]
+    let shift = f.shift.to_i64() + wasted.to_i64()
+    let expected = filter_i64(f.order, f, s, wasted.to_i64(), shift, mut wide)
+    assert filter_block_depth(f, s, depth, wasted, mut fast) == expected
+    assert std.slice.eq(fast[f.order..s.len()], wide[f.order..s.len()])
+}
+
+test "split LPC filters agree with wide sums across chunk and shift thresholds" {
+    let comparisons = 0u64
+    let rng = std.rand.seeded(901)
+    let s: [i32; 4096] = [0; 4096]
+    for depth in [1u64, 8, 16, 17, 18, 24, 25] {
+        let limit = 1i32 << (depth - 1).to_i32()
+        for i in 0..4096 { s[i] = rng.below(2 * limit.to_u64()).to_i32() - limit }
+        s[0] = -limit
+        s[1] = limit - 1
+        s[2] = -limit
+        for order in [8u64, 12] {
+            let small = Filter { order, shift: 0, coeffs: [0; 12] }
+            let large = Filter { order, shift: 0, coeffs: [0; 12] }
+            for j in 0..order {
+                small.coeffs[j] = rng.below(16).to_i16() - 8
+                large.coeffs[j] = if j % 2 == 0 { -32768 } else { 32767 }
+            }
+            for shift in [0u8, 1, 8, 11, 12, 13, 15, 31] {
+                small.shift = shift
+                large.shift = shift
+                for n in [8u64, 9, 12, 13, 255, 256, 264, 268, 269, 520, 4096] {
+                    if n >= order {
+                        compare_filter(small, s[..n], depth, 0)
+                        compare_filter(large, s[..n], depth, 0)
+                        comparisons += 2
+                    }
+                }
+            }
+        }
+    }
+    assert comparisons == 2 * 7 * 8 * (11 + 9)
+}
+
+test "bounded i32 filters match depth 25 on both sides of the coefficient cutoff" {
+    for depth in [16u64, 17] {
+        let peak = if depth == 16 { 32767i32 } else { 65535i32 }
+        let lo = if depth == 16 { -32768i32 } else { -65535i32 }
+        let s: [i32; 269] = [0; 269]
+        for order in [8u64, 12] {
+            for shift in [0u8, 12] {
+                for delta in 0..3 {
+                    let norm = (if depth == 16 { 65533u64 } else { 32765u64 }) + delta
+                    let f = Filter { order, shift, coeffs: [0; 12] }
+                    for j in 0..order {
+                        let extra = if j < norm % order { 1u64 } else { 0u64 }
+                        let c = (norm / order + extra).to_i16()
+                        f.coeffs[j] = if j % 2 == 0 { c } else { -c }
+                    }
+                    for wasted in [0u64, 3] {
+                        for i in 0..269 {
+                            let x = if i < 32 { lo } else if i < 64 || i % 2 == 1 { peak }
+                                else { lo }
+                            s[i] = x & -(1i32 << wasted.to_i32())
+                        }
+                        let fast: [u32; 269] = [0; 269]
+                        let wide: [u32; 269] = [0; 269]
+                        let ok = filter_block_depth(f, s, depth, wasted, mut fast)
+                        assert filter_block_depth(f, s, 25, wasted, mut wide) == ok
+                        assert fast == wide
+                        compare_filter(f, s, depth, wasted)
+                    }
+                }
+            }
+        }
+    }
+}

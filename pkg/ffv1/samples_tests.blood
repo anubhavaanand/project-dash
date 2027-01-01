@@ -1,0 +1,490 @@
+namespace ffv1
+
+priv fn flat_quant() -> Quant {
+    Quant { values: Vec.filled(1280, 0), contexts: 1, kind: .ThreeFast }
+}
+
+/// Scalar interior encoder for two contiguous rows. Borders are supplied by the caller.
+priv fn scalar_interior(
+    mut w: RangeWriter, q: Quant, mut states: [u8], band: [u8],
+) {
+    let width = band.len() / 2
+    let area = Region { start: 0, stride: width, width, height: 2 }
+    for x in 1..width - 1 {
+        let i = width + x
+        let p = predict(band, area, q.values, x, 1, i, band[i - 1].to_i32(), false)
+        let base = 32 * p.context.unsigned_abs().to_u64()
+        let delta = band[i].to_i32() - p.value
+        let residual = if p.context < 0 { -delta } else { delta }
+        write_symbol(mut w, mut states[base..base + 32], .Signed, fold_signed(residual, 8))
+    }
+}
+
+priv fn check_interior_writer(
+    q: Quant, band: [u8], pos: u64, pending: u32,
+) needs { std.test.Asserts } {
+    let a = Vec.filled(q.contexts * 32, 128u8)
+    let b = a.clone()
+    let w = RangeWriter { bytes: Vec.filled(pos, 91), pending: pending.to_i32() }
+    scalar_interior(mut w, q, mut a, band)
+    let f = FastWriter { low: 0, span: 65280, pending, run: 0, pos }
+    let out: Vec<u8> = []
+    let buf: [u8; 4096] = [91; 4096]
+    let n = band.len() / 2
+    write_row_interior(mut f, mut out, mut buf, q.values, mut b, band[n..], band[..n])
+    f.pos = flush_fast(mut out, buf, f.pos)
+    same_writer(w, f, out)
+    if pos == WRITE_BUF_FLUSH_AT { assert out.len() - pos > WRITE_BUF_LEN / 2 }
+    assert a == b
+}
+
+test "interior encoding matches scalar symbols through the first chunk boundary" {
+    assert WRITE_CHUNK_PIXELS == 128
+    let rng = std.rand.seeded(321)
+    let band: [u8; 272] = [0; 272]
+    for b in mut band { b = rng.below(256).to_u8() }
+    let q = encoder_quant()
+    for width in 2..137 { check_interior_writer(q, band[..2 * width], 0, 42) }
+}
+
+test "flat and noisy chunks cross the staging flush threshold" {
+    assert WRITE_BUF_FLUSH_AT == 1920
+    let band = Vec.zeroed_u8(8400)
+    let rng = std.rand.seeded(322)
+    for b in mut band { b = rng.below(256).to_u8() }
+    std.slice.fill(mut band.slice_mut(0, 200), 40)
+    std.slice.fill(mut band.slice_mut(4200, 4400), 90)
+    for row in [0u64, 4200] {
+        std.slice.fill(mut band.slice_mut(row + 2944, row + 3204), 213)
+    }
+    check_interior_writer(encoder_quant(), band, WRITE_BUF_FLUSH_AT, 127)
+}
+
+test "eight zero symbols agree with bit coding across the shortcut thresholds" {
+    assert ZERO_RUN_LENGTH == 8
+    assert ZERO_RUN_STATE == 248
+    assert ZERO_RUN_MIN_SPAN == 512
+    for span in [256u32, 511, 512, 513, 65280] {
+        for initial in [128u8, 247, 248] {
+            let a = initial
+            let b = initial
+            let w = RangeWriter { bytes: [], span, pending: 66 }
+            for _ in 0..8 { write_bit(mut w, mut a, 1) }
+            let buf: [u8; 4096] = [0; 4096]
+            let f = FastWriter { low: 0, span, pending: 66, run: 0, pos: 0 }
+            let out: Vec<u8> = []
+            write_zero_run_fast(mut f, mut out, mut buf, mut b)
+            f.pos = flush_fast(mut out, buf, f.pos)
+            same_writer(w, f, out)
+            assert a == b
+        }
+    }
+}
+
+@derive(Copy)
+priv enum InteriorTail {
+    Exact
+    Padded
+}
+
+priv fn compare_interior(
+    data: [u8], q: Quant, initial: [u8], band: [u8], tail: InteriorTail,
+) needs { std.test.Asserts } fails { Error } {
+    let n = band.len() / 2
+    let area = Region { start: 0, stride: n, width: n, height: 2 }
+    let r = start_range(data, .Slice)?
+    let p = r
+    let a: Vec<u8> = []
+    a.push_bytes(initial)
+    let b = a.clone()
+    let scalar: Vec<u8> = []
+    scalar.push_bytes(band)
+    std.slice.fill(mut scalar.slice_mut(n + 1, 2 * n - 1), 0x9b)
+    let fast = scalar.clone()
+    let left = band[n].to_i32()
+    for x in 1..n - 1 {
+        left = read_pixel_checked(
+            mut r, data, q, q.values, mut a, area, x, 1, n + x, left, false, mut scalar,
+        )?
+    }
+    let last = read_row_interior(mut p, data, q.values, mut b, n, n, mut fast, band[n].to_i32())?
+    assert last == left
+    assert last == band[2 * n - 2].to_i32()
+    assert std.bytes.eq(scalar, band)
+    assert fast == scalar
+    assert a == b
+    same_reader(p, r)
+    if tail is .Exact { finish_slice(mut p, data)? }
+}
+
+priv fn interior_stream(q: Quant, initial: [u8], band: [u8]) -> Vec<u8> {
+    let w = RangeWriter { bytes: [] }
+    let states: Vec<u8> = []
+    states.push_bytes(initial)
+    scalar_interior(mut w, q, mut states, band)
+    finish_range(mut w, .Slice)
+    w.bytes
+}
+
+test "a noisy interior crosses multiple windows and decodes the padded tail" {
+    let q = encoder_quant()
+    let states = Vec.filled(32 * q.contexts, 128u8)
+    let rng = std.rand.seeded(501)
+    let band = Vec.zeroed_u8(1400)
+    for b in mut band { b = rng.below(256).to_u8() }
+    let data = interior_stream(q, states, band)
+    assert data.len() > 512
+    compare_interior(data, q, states, band, .Exact)?
+    let bad = signed_payload(128)
+    bad.resize_u8(300, 0)
+    let r = start_range(bad, .Slice)?
+    let result = try read_row_interior(mut r, bad, q.values, mut states, 700, 700, mut band, 0)
+    assert result is .Err(.Malformed)
+}
+
+test "a window reload inside a saturated run preserves both later breaks" {
+    let q = flat_quant()
+    let band = Vec.zeroed_u8(2000)
+    let mutator = std.rand.seeded(554)
+    // Accumulate residuals so the first 239-byte refill falls in the flat section.
+    for x in 1..227 {
+        let delta = 2 * x + 3 * x * x
+        band[1000 + x] = (band[999 + x].to_u64() + delta).to_u8()
+    }
+    let flat = band[1226]
+    std.slice.fill(mut band.slice_mut(1227, 2000), flat)
+    band[1400] ^= 37
+    band[1453] ^= 51
+    for x in 1500..1810 { band[x] = mutator.below(256).to_u8() }
+    let a: [u8; 32] = [128; 32]
+    let data = interior_stream(q, a, band)
+    assert data.len() > 512
+    let r = start_range(data, .Slice)?
+    let b = a
+    let probe = Vec.zeroed_u8(2000)
+    let x = read_row_win_chunk(
+        mut r, data.view_of()[2..258], q.values, mut b, 1000, 1000, mut probe, 1, 0,
+    )
+    assert r.pos >= 241
+    assert x > 227
+    assert x < 400
+    assert b[0] == 248
+    compare_interior(data, q, a, band, .Exact)?
+    let short = data.view_of()[..data.len() - 4]
+    let cut = start_range(short, .Slice)?
+    let s = a
+    let result = try read_row_interior(mut cut, short, q.values, mut s, 1000, 1000, mut probe, 0)
+    assert result is .Err(.Malformed)
+}
+
+test "saturated runs break after 12 or 64 zeros with short and full windows" {
+    let q = flat_quant()
+    let initial: [u8; 32] = [128; 32]
+    initial[0] = 248
+    for x in [13u64, 65] {
+        let band = Vec.zeroed_u8(2000)
+        band[1000 + x] = 133
+        band[1055 + x] = 71
+        let data = interior_stream(q, initial, band)
+        assert data.len() < 256
+        compare_interior(data, q, initial, band, .Exact)?
+        let end = data.len() + 256
+        data.resize_u8(end, 0)
+        compare_interior(data, q, initial, band, .Padded)?
+    }
+}
+
+test "interior tails permit one virtual refill and reject a positive 128" {
+    let q = flat_quant()
+    let band: [u8; 8] = [0; 8]
+    let data: [u8; 2] = [1, 0]
+    for pos in [2u64, 3, 4] {
+        let r = RangeReader { part: .Slice, low: 128, span: 256, pos }
+        let a: [u8; 32] = [128; 32]
+        let result = try read_row_interior(mut r, data, q.values, mut a, 3, 3, mut band, 0)
+        if pos == 2 {
+            assert result is .Ok(0)
+            assert r.pos == 3
+        } else {
+            assert result is .Err(.Malformed)
+        }
+    }
+    let bad = signed_payload(128)
+    assert bad.len() < 256
+    let r = start_range(bad, .Slice)?
+    let a: [u8; 32] = [128; 32]
+    let result = try read_row_interior(mut r, bad, q.values, mut a, 4, 4, mut band, 0)
+    assert result is .Err(.Malformed)
+}
+
+/// Compare checked and optimized coding before termination, then check every padding byte.
+priv fn check_tile(
+    q: Quant, area: Region, pixels: [u8], pending: i32,
+) needs { std.test.Asserts } fails { Error } {
+    let a = Vec.filled(32 * q.contexts, 128u8)
+    let b = a.clone()
+    let c = a.clone()
+    let w = RangeWriter { bytes: [], pending }
+    let scalar = RangeWriter { bytes: [], pending }
+    let extended = uses_five_gradients(q.values)
+    for y in 0..area.height {
+        write_row_checked(mut scalar, q, q.values, mut a, area, y, extended, pixels)?
+    }
+    write_plane(mut w, q, mut b, area, pixels)?
+    assert w.low == scalar.low
+    assert w.span == scalar.span
+    assert w.run == scalar.run
+    assert w.pending == scalar.pending
+    assert w.bytes == scalar.bytes
+    assert a == b
+    finish_range(mut w, .Slice)
+    let prefix: u64 = if pending < 0 { 0 } else { 1 }
+    let data = w.bytes.view_of()[prefix..]
+    let r = start_range(data, .Slice)?
+    let dst = Vec.filled(pixels.len(), 0xbdu8)
+    read_plane(mut r, data, q, mut c, area, mut dst)?
+    finish_slice(mut r, data)?
+    assert std.bytes.eq(dst, pixels)
+    assert c == a
+}
+
+test "nonzero plane offsets preserve row gaps and surrounding bytes" {
+    let area = Region { start: 29, stride: 11, width: 5, height: 4 }
+    let pixels: [u8; 77] = [0xbd; 77]
+    for y in 0..4 {
+        for x in 0..5 { pixels[29 + y * 11 + x] = (x * 71 + y * 17).to_u8() }
+    }
+    pixels[33] = 255
+    pixels[62] = 128
+    pixels[66] = 254
+    check_tile(encoder_quant(), area, pixels, -1)?
+}
+
+test "five signed gradients observe tile borders and distant neighbors" {
+    let area = Region { start: 9, stride: 7, width: 3, height: 3 }
+    let q = Quant { values: Vec.filled(1280, 0), contexts: 122 }
+    let weight: i32 = 1
+    for g in 0..5 {
+        for i in 1..256 { q.values[g * 256 + i] = if i < 128 { weight } else { -weight } }
+        weight *= 3
+    }
+    assert uses_five_gradients(q.values)
+    let src: [u8; 9] = [13, 255, 7, 200, 26, 0, 2, 128, 50]
+    let values: [i32; 9] = [0, 13, 255, 13, 255, 7, 200, 2, 102]
+    let contexts: [i32; 9] = [0, -26, 26, -101, 101, -110, 101, -101, 58]
+    let pixels: [u8; 32] = [0xbd; 32]
+    for i in 0..9 {
+        let x = i % 3
+        let y = i / 3
+        let at = 9 + y * 7 + x
+        pixels[at] = src[i]
+        let p = predict(pixels, area, q.values, x, y, at, pixels[at - 1].to_i32(), true)
+        assert p.value == values[i]
+        assert p.context == contexts[i]
+    }
+    check_tile(q, area, pixels, -1)?
+}
+
+test "half-range residuals fold to minus 128 with either context sign" {
+    let pixels: [u8; 6] = [0xbd, 0xbd, 0xbd, 128, 0xbd, 0xbd]
+    let area = Region { start: 3, stride: 1, width: 1, height: 1 }
+    for sign in [-1i32, 1] {
+        let q = Quant { values: Vec.filled(1280, sign), contexts: 6 }
+        let a: [u8; 192] = [128; 192]
+        let w = RangeWriter { bytes: [] }
+        write_plane(mut w, q, mut a, area, pixels)?
+        finish_range(mut w, .Slice)
+        assert w.bytes == signed_payload(-128)
+        check_tile(q, area, pixels, -1)?
+        let pair = Region { width: 2, stride: 2, ..area }
+        let two: [u8; 6] = [0xbd, 0xbd, 0xbd, 128, 0, 0xbd]
+        check_tile(q, pair, two, -1)?
+        let near = pixels
+        near[3] = 127
+        let next = RangeWriter { bytes: [] }
+        let fresh: [u8; 192] = [128; 192]
+        write_plane(mut next, q, mut fresh, area, near)?
+        finish_range(mut next, .Slice)
+        assert next.bytes == signed_payload(127 * sign)
+    }
+}
+
+priv fn reject_area(q: Quant, area: Region, n: u64) needs { std.test.Asserts } {
+    let r = RangeReader { part: .Slice, low: 65000 }
+    let states = Vec.filled(n, 128u8)
+    let pixels: [u8; 4] = [0; 4]
+    let result = try read_plane(mut r, [0, 0], q, mut states, area, mut pixels)
+    assert result is .Err(.Malformed)
+    assert r.low == 65000
+    assert r.span == 65280
+}
+
+test "plane bounds, model size and context index fail before reading a symbol" {
+    assert TABLE_SIZE == 1280
+    assert MAX_CONTEXTS == 32768
+    assert STATE_SIZE == 32
+    let unit = Region { start: 0, stride: 1, width: 1, height: 1 }
+    let q = flat_quant()
+    for area in [
+        Region { width: 0, ..unit },
+        Region { height: 0, ..unit },
+        Region { width: 2, ..unit },
+        Region { start: 4, ..unit },
+        Region { start: 5, ..unit },
+        Region { start: 1, stride: 3, height: 2, ..unit },
+    ] {
+        reject_area(q, area, 32)
+    }
+    check_plane_bounds(q, Region { stride: 3, height: 2, ..unit }, 4)?
+    reject_area(Quant { values: Vec.filled(10, 0), contexts: 1 }, unit, 32)
+    let max = Quant { values: Vec.filled(1280, 0), contexts: 32768 }
+    check_plane_bounds(max, unit, 1)?
+    let empty = Quant { values: Vec.filled(1280, 0), contexts: 0 }
+    assert (try check_plane_bounds(empty, unit, 4)) is .Err(.Malformed)
+    reject_area(empty, unit, 0)
+    reject_area(Quant { values: Vec.filled(1280, 0), contexts: 32769 }, unit, 32769 * 32)
+    let extended = Quant { values: Vec.filled(1280, 1), contexts: 32 }
+    reject_area(extended, unit, 1023)
+    reject_area(extended, unit, 1025)
+    for contexts in [2u64, 3] {
+        let bad = flat_quant()
+        bad.contexts = contexts
+        std.slice.fill(mut bad.values.slice_mut(0, 768), 1)
+        bad.kind = quant_kind(bad.values, bad.contexts)
+        reject_area(bad, unit, contexts * 32)
+    }
+}
+
+test "flat padded tiles span group boundaries and isolated changes" {
+    let q = encoder_quant()
+    for width in [7u64, 9, 10, 16, 18, 25, 26, 27, 35] {
+        let stride = width + 3
+        let area = Region { start: 5, stride, width, height: 5 }
+        let levels = [0u8, 1, 7, 64, 128, 199, 200, 255]
+        let pixels = Vec.filled(5 * stride + 9, 0xbdu8)
+        for y in 0..5 {
+            let row = 5 + stride * y
+            let fill = if y == 0 { 200u8 } else { levels[(width + y) % 8] }
+            std.slice.fill(mut pixels.slice_mut(row, row + width), fill)
+            pixels[row + width - 1] = 245
+            if width < 27 { continue }
+            if y == 2 {
+                pixels[row + 17] ^= 1
+                pixels[row + 25] ^= 3
+            }
+        }
+        check_tile(q, area, pixels, -1)?
+    }
+}
+
+priv fn single_change(
+    width: u64, x: u64, value: i32, initial: u8,
+) needs { std.test.Asserts } fails { Error } {
+    let q = flat_quant()
+    let start: u64 = if width == 3 { 0 } else { 3 }
+    let area = Region { start, stride: width + start, width, height: 2 }
+    let w = RangeWriter { bytes: [] }
+    let a: [u8; 32] = [128; 32]
+    a[0] = initial
+    let b = a
+    for i in 0..2 * width {
+        write_symbol(mut w, mut a, .Signed, if i == width + x { value } else { 0 })
+    }
+    finish_range(mut w, .Slice)
+    let r = start_range(w.bytes, .Slice)?
+    let dst = Vec.filled(2 * area.stride + start, 0xbdu8)
+    if value != -128 {
+        let result = try read_plane(mut r, w.bytes, q, mut b, area, mut dst)
+        assert result is .Err(.Malformed)
+        return
+    }
+    read_plane(mut r, w.bytes, q, mut b, area, mut dst)?
+    finish_slice(mut r, w.bytes)?
+    assert std.bytes.eq(a, b)
+    let expected = Vec.filled(dst.len(), 0xbdu8)
+    std.slice.fill(mut expected.slice_mut(start, start + width), 0)
+    let row = start + area.stride
+    std.slice.fill(mut expected.slice_mut(row, row + x), 0)
+    std.slice.fill(mut expected.slice_mut(row + x, row + width), 128)
+    assert dst == expected
+}
+
+test "second-row breaks cover every group offset and both checked borders" {
+    for x in 1..=25 { single_change(26, x, -128, 248)? }
+    for x in 0..3 {
+        for v in [128i32, -129, 255, -256, -128] { single_change(3, x, v, 128)? }
+    }
+}
+
+test "one-pixel planes reject residuals outside signed byte range" {
+    let area = Region { start: 0, stride: 1, width: 1, height: 1 }
+    for value in [128i32, -129, 255, -256, 256, 1024] {
+        let data = signed_payload(value)
+        let r = start_range(data, .Slice)?
+        let states: [u8; 32] = [128; 32]
+        let dst: [u8; 1] = [77]
+        let result = try read_plane(mut r, data, flat_quant(), mut states, area, mut dst)
+        assert result is .Err(.Malformed)
+        assert dst[0] == 77
+    }
+}
+
+test "leading flat rows match checked encoding before and after the first pending byte" {
+    let q = encoder_quant()
+    let w = RangeWriter { bytes: [] }
+    let s = Vec.filled(32 * q.contexts, 128u8)
+    let area = Region { start: 0, stride: 3, width: 3, height: 1 }
+    write_plane(mut w, q, mut s, area, [0, 0, 0])?
+    assert w.pending < 0
+    check_tile(q, Region { height: 24, ..area }, [0; 72], -1)?
+    for width in [10u64, 11, 200, 400] {
+        let tile = Region { start: 0, stride: width, width, height: 2 }
+        for level in [97u8, 199] {
+            let pixels = Vec.filled(2 * width, 97u8)
+            std.slice.fill(mut pixels.slice_mut(width, 2 * width), level)
+            if width == 400 {
+                let rng = std.rand.seeded(123)
+                for i in 280..340 {
+                    pixels[i] = rng.below(256).to_u8()
+                    pixels[i + width] = rng.below(256).to_u8()
+                }
+            }
+            check_tile(q, tile, pixels, 51)?
+        }
+    }
+}
+
+test "three-gradient symbols keep state offsets above 65535" {
+    let q = Quant { values: Vec.filled(1280, 0), contexts: 2401 }
+    std.slice.fill(mut q.values.slice_mut(0, 768), 800)
+    q.kind = quant_kind(q.values, q.contexts)
+    assert q.kind is .ThreeFast
+    let pixels: [u8; 32] = [0; 32]
+    for i in 0..32 { pixels[i] = (17 * i + 83).to_u8() }
+    let area = Region { start: 0, stride: 16, width: 16, height: 2 }
+    let p = predict(pixels, area, q.values, 1, 1, 17, pixels[16].to_i32(), false)
+    assert p.context * 32 == 76800
+    check_tile(q, area, pixels, 51)?
+}
+
+test "quant_kind classifies gradient modes and defaults fail closed" {
+    assert encoder_quant().kind is .ThreeFast
+    let literal = Quant { values: Vec.filled(TABLE_SIZE, 0), contexts: 1 }
+    assert literal.kind is .Five
+    let short = Vec.filled(10, 0i32)
+    assert quant_kind(short, 1) is .Five
+
+    let vals = Vec.filled(TABLE_SIZE, 0i32)
+    vals[1] = 2
+    vals[257] = 3
+    vals[513] = -4
+    assert !uses_five_gradients(vals)
+    assert three_gradient_in_bounds(vals, 10)
+    assert quant_kind(vals, 10) is .ThreeFast
+    assert !three_gradient_in_bounds(vals, 9)
+    assert quant_kind(vals, 9) is .ThreeChecked
+
+    vals[768] = 1
+    assert uses_five_gradients(vals)
+    assert quant_kind(vals, 100) is .Five
+}

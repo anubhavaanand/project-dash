@@ -1,0 +1,479 @@
+namespace snappy
+
+priv const GUARD: u8 = 0xa7
+priv const MAGIC: [u8; 10] = b"\xff\x06\0\0sNaPpY"
+
+priv fn guarded(bytes: [u8]) needs { std.test.Asserts } {
+    assert std.bytes.count_byte(bytes, GUARD) == bytes.len()
+}
+
+// Alternate incompressible spans with periodic text so both token types recur.
+priv fn mixed(n: u64, seed: u64) -> Vec<u8> {
+    let data = std.rand.stream_bytes(seed, n)
+    let phrase = b"some repeated words "
+    let span: u64 = if n < 512 { 32 } else { 512 }
+    for i in 0..n {
+        if i % span >= span * 5 / 16 { data[i] = phrase[i % phrase.len()] }
+    }
+    data
+}
+
+priv fn sample(n: u64, mut r: std.rand.Rng) -> Vec<u8> {
+    let flavor = r.below(4)
+    if flavor == 0 { return std.rand.stream_bytes(r.next(), n) }
+    if flavor == 1 { return mixed(n, r.next()) }
+    if flavor == 2 { return Vec.filled<u8>(n, r.below(256).to_u8()) }
+    let period = 1 + r.below(40)
+    let pattern = std.rand.stream_bytes(r.next(), period)
+    Vec.from_fn<u8>(n, { i => pattern[i % period] })
+}
+
+priv fn flip_bit(mut data: Vec<u8>, mut r: std.rand.Rng) {
+    let at = r.below(data.len())
+    data[at] ^= 1 << r.below(8).to_u8()
+}
+
+priv fn preamble(n: u64) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(bind.varint_len(n))
+    let width = bind.put_u64_varint(mut buf, 0, n)
+    buf.truncate(width)
+    buf
+}
+
+priv fn literal(mut wire: Vec<u8>, src: [u8]) {
+    let n = src.len()
+    if n == 0 { return }
+    if n <= 60 {
+        wire.push(((n - 1) * 4).to_u8())
+    } else if n <= 256 {
+        wire.push(240)
+        wire.push((n - 1).to_u8())
+    } else if n <= 65_536 {
+        wire.push(244)
+        wire.push_u16_le((n - 1).to_u16())
+    } else {
+        wire.push(248)
+        wire.push_u24_le((n - 1).to_u32())
+    }
+    wire.push_bytes(src)
+}
+
+priv fn literal_block(src: [u8]) -> Vec<u8> {
+    let wire = preamble(src.len())
+    literal(mut wire, src)
+    wire
+}
+
+priv fn copy_token(mut wire: Vec<u8>, width: u64, n: u64, distance: u64) {
+    if width == 1 {
+        wire.push((1 + 4 * (n - 4) + 32 * (distance / 256)).to_u8())
+        wire.push((distance % 256).to_u8())
+    } else if width == 2 {
+        wire.push((2 + 4 * (n - 1)).to_u8())
+        wire.push_u16_le(distance.to_u16())
+    } else {
+        wire.push((3 + 4 * (n - 1)).to_u8())
+        wire.push_u32_le(distance.to_u32())
+    }
+}
+
+// Restrict the standard ULEB128 reader to Snappy's 32-bit domain.
+priv fn ref_size(src: [u8]) -> (u64, u64) fails { Error } {
+    match bind.read_uleb128(src, 0) {
+        .Ok { value, next } => {
+            if next > 5 || value > 0xffff_ffff { fail .Corrupt }
+            (value, next)
+        }
+        .Truncated => {
+            if src.len() >= 5 { fail .Corrupt }
+            fail .Truncated
+        }
+        .Overflow => fail .Corrupt
+    }
+}
+
+// Read one token at a time. A distance of zero denotes a literal; reject zero
+// copy offsets here so the scalar interpreter cannot confuse the two.
+priv fn ref_token(src: [u8], mut at: u64) -> (u64, u64) fails { Error } {
+    if at >= src.len() { fail .Truncated }
+    let tag = src[at].to_u64()
+    at += 1
+    let code = tag / 4
+    let kind = tag % 4
+    if kind == 0 && code < 60 { return (code + 1, 0) }
+    let width = if kind == 0 { code - 59 } else { 1 << (kind - 1) }
+    if src.len() - at < width { fail .Truncated }
+    let operand: u64 = 0
+    for i in 0..width { operand = 256 * operand + src[at + width - i - 1].to_u64() }
+    at += width
+    if kind == 0 { return (operand + 1, 0) }
+    if kind == 1 { operand += 256 * (code / 8) }
+    if operand == 0 { fail .Corrupt }
+    (if kind == 1 { 4 + code % 8 } else { code + 1 }, operand)
+}
+
+priv fn ref_decompress_raw(src: [u8], cap: u64) -> Vec<u8> fails { Error } {
+    let (size, at) = ref_size(src)?
+    if size > cap { fail .OutputTooLarge }
+    if size == 0 && at != src.len() { fail .Corrupt }
+    // Invert the expansion bound: how many bytes must follow the first literal?
+    if size > 4_096 {
+        let tail = (size - 1) % 64
+        let extra = if tail <= 1 { tail } else if tail <= 11 { 2 } else { 3 }
+        if src.len() - at < 2 + (size - 1) / 64 * 3 + extra { fail .Truncated }
+    }
+    ref_body(src, at, size)?
+}
+
+priv fn ref_body(src: [u8], start: u64, size: u64) -> Vec<u8> fails { Error } {
+    let at = start
+    let out = Vec.with_capacity_u8(std.num.min(size, 65_536))
+    while at < src.len() {
+        let (n, dist) = ref_token(src, mut at)?
+        if dist == 0 && n > src.len() - at { fail .Truncated }
+        if dist > out.len() || n > size - out.len() { fail .Corrupt }
+        if dist == 0 {
+            out.push_bytes(src[at..at + n])
+            at += n
+        } else {
+            for _ in 0..n {
+                let byte = out[out.len() - dist]
+                out.push(byte)
+            }
+        }
+    }
+    if out.len() < size { fail .Truncated }
+    out
+}
+
+priv fn raw_bytes(wire: [u8], cap: u64, want: [u8]) needs { std.test.Asserts } fails { Error } {
+    assert uncompressed_length(wire)? == want.len()
+    assert std.bytes.eq(decompress(wire, cap)?, want)
+    let dst = Vec.filled<u8>(want.len() + 8, GUARD)
+    assert decompress_slice(wire, mut dst)? == want.len()
+    assert std.bytes.eq(dst[..want.len()], want)
+    guarded(dst[want.len()..])
+}
+
+// Invalid preambles and cap failures must leave every byte untouched. For a
+// body failure the guard starts at the declared end, inside the passed slice.
+priv fn slice_error(src: [u8], cap: u64, want: Error) needs { std.test.Asserts } {
+    let (size, at) = ref_size(src) ?? (0, 0)
+    let limit = std.num.min(size, cap)
+    if limit > 131_072 { return }
+    let len = if size > cap { cap } else { size + 16 }
+    let dst = Vec.filled<u8>(len + 8, GUARD)
+    let expected = want
+    // Only allocating decoders preflight expansion. A short body can still
+    // start with a corrupt token, so interpret it separately for the slice.
+    if size > 4_096 && size <= cap {
+        if (try parse_and_check_raw_header(src, cap)) is .Err(.Truncated) {
+            assert want == .Truncated
+            let .Err(body_error) = try ref_body(src, at, size) else {
+                assert false
+                return
+            }
+            expected = body_error
+        }
+    }
+    assert (try decompress_slice(src, mut dst[..len])) is .Err(e) && e == expected
+    if size > cap { guarded(dst) } else { guarded(dst[size..]) }
+}
+
+priv fn compare_raw(src: [u8], cap: u64) needs { std.test.Asserts } fails { Error } {
+    match try ref_decompress_raw(src, cap) {
+        .Ok(want) => raw_bytes(src, cap, want)?
+        .Err(want) => {
+            assert (try decompress(src, cap)) is .Err(e) && e == want
+            slice_error(src, cap, want)
+        }
+    }
+}
+
+priv fn header_matrix(wire: [u8]) needs { std.test.Asserts } fails { Error } {
+    for cap in [1_024u64, 4_095, 4_096, 4_097, std.u64.MAX] { compare_raw(wire, cap)? }
+}
+
+test "raw decoder matches ref_decompress_raw on edges and errors" {
+    let prefix = b"\x80\x80\x80\x80"
+    for i in 0..5 { header_matrix(prefix[..i])? }
+    for b in [0u8, 1, 15, 16, 17, 127, 128, 255] {
+        header_matrix([128, 128, 128, 128, b])?
+    }
+    header_matrix(b"\xff\xff\xff\xff\x0f")?
+    header_matrix(b"\x81\x80\x80\x80\x00\x00x")?
+    header_matrix(b"\x80\x00")?
+    header_matrix(b"\xff\x1f\x00x")?
+    header_matrix(b"\x80\x20\x00x")?
+    header_matrix(b"\x81\x20\x00x")?
+    header_matrix(b"\x80\x20\x01\0")?
+    header_matrix(b"\x81\x20\x01\0")?
+    let bytes = std.rand.stream_bytes(432, 130)
+    for size in [79u64, 80, 81, 127, 128, 129] {
+        let single = literal_block(bytes[..size])
+        golden_raw(single, size, bytes[..size])?
+        let short = preamble(size)
+        literal(mut short, bytes[..16])
+        copy_token(mut short, 2, std.num.min(size - 16, 64), 7)
+        if size > 80 { copy_token(mut short, 2, size - 80, 7) }
+        assert short.len() - bind.varint_len(size) < 80
+        let want = ref_decompress_raw(short, size)?
+        raw_bytes(short, size, want)?
+        let dst = Vec.filled<u8>(size, GUARD)
+        assert (try decompress_slice(short, mut dst[..size - 1])) is .Err(.OutputTooLarge)
+        guarded(dst)
+        assert decompress_slice(short, mut dst)? == size
+        assert std.bytes.eq(dst, want)
+        zero_offset(size, bytes[..16], 2, 1, bytes[..size - 16])?
+
+        // Vary input and output slack independently for the unfused literal.
+        for prefix in [16u64, 60] {
+            let grid = prefix == 60 && size <= 81
+            let first = if grid { 79 } else { size }
+            let last = if grid { 81 } else { size }
+            for body in first..=last {
+                let wire = preamble(size)
+                let overhead: u64 = if size > 81 { 6 } else { 5 }
+                let n = size + overhead - body
+                literal(mut wire, bytes[..prefix])
+                copy_token(mut wire, 2, n, 7)
+                literal(mut wire, bytes[..size - prefix - n])
+                assert wire.len() == bind.varint_len(size) + body
+                raw_bytes(wire, size, ref_decompress_raw(wire, size)?)?
+            }
+        }
+    }
+}
+
+test "literal followers and fused stores agree at the decode slack boundary" {
+    assert DECODE_SLACK == 80
+    let bytes = std.rand.stream_bytes(987, 160)
+    for n in [1u64, 16, 17, 32, 33, 60] {
+        for width in 0..4 {
+            let lens: [u64; 4] = [5, 4, 64, 8]
+            let size = n + lens[width] + 90
+            let wire = preamble(size)
+            literal(mut wire, bytes[..n])
+            if width == 0 {
+                literal(mut wire, b"after")
+            } else {
+                copy_token(mut wire, width, lens[width], n)
+            }
+            literal(mut wire, bytes[..90])
+            raw_bytes(wire, size, ref_decompress_raw(wire, size)?)?
+        }
+    }
+    for dist in [1u64, 7, 16, 32] {
+        for slack in 79..82 {
+            let start = if dist == 32 { 32 } else { 0 }
+            let wire = preamble(start + 80)
+            literal(mut wire, bytes[..start])
+            let pos = wire.len()
+            literal(mut wire, bytes[32..48])
+            copy_token(mut wire, 2, 64, dist)
+            wire.resize_u8(pos + slack, 0)
+            // Extra input after the copy is invalid, but forces the exact
+            // input threshold with only 80 output bytes remaining.
+            let dst = Vec.filled<u8>(start + 80 + 8, GUARD)
+            let cursor = DecodeCursor { in_pos: 1, out_pos: 0 }
+            decompress_fast(wire, start + 80, mut cursor, mut dst)?
+            let fused = slack >= 80
+            assert cursor.in_pos == pos + (if fused { 20 } else { 0 })
+            assert cursor.out_pos == start + (if fused { 80 } else { 0 })
+            guarded(dst[start + 80..])
+            compare_raw(wire, start + 80)?
+            wire.truncate(pos + 20)
+            let want = ref_decompress_raw(wire, start + 80)?
+            if fused { assert std.bytes.eq(dst[..start + 80], want) }
+            raw_bytes(wire, start + 80, want)?
+            let full = preamble(start + 170)
+            full.push_bytes(wire[1..])
+            literal(mut full, bytes[..90])
+            raw_bytes(full, start + 170, ref_decompress_raw(full, start + 170)?)?
+            let limits = Vec.filled<u8>(start + 89, GUARD)
+            for available in 79..82 {
+                let cursor = DecodeCursor { in_pos: 2, out_pos: 0 }
+                decompress_fast(full, start + available, mut cursor, mut limits)?
+                let fused = available >= 80
+                assert cursor.in_pos == pos + (if fused { 21 } else { 1 })
+                assert cursor.out_pos == start + (if fused { 80 } else { 0 })
+                guarded(limits[start + available..])
+            }
+        }
+    }
+}
+
+priv fn zero_offset(size: u64, prefix: [u8], width: u64, n: u64, tail: [u8])
+    needs { std.test.Asserts } fails { Error } {
+    let wire = preamble(size)
+    literal(mut wire, prefix)
+    copy_token(mut wire, width, n, 0)
+    literal(mut wire, tail)
+    if size >= 80 {
+        let cursor = DecodeCursor { in_pos: bind.varint_len(size), out_pos: 0 }
+        let dst = Vec.zeroed_u8(size)
+        assert (try decompress_fast(wire, size, mut cursor, mut dst)) is .Err(.Corrupt)
+    }
+    assert (try ref_decompress_raw(wire, size)) is .Err(.Corrupt)
+    compare_raw(wire, size)?
+}
+
+priv fn copy_grid(width: u64, n: u64, dist: u64, prefix: [u8])
+    needs { std.test.Asserts } fails { Error } {
+    for tail in [0u64, 90] {
+        for missing in 0..2 {
+            let size = dist - missing + n + tail
+            let wire = preamble(size)
+            literal(mut wire, prefix[..dist - missing])
+            copy_token(mut wire, width, n, dist)
+            literal(mut wire, prefix[..tail])
+            compare_raw(wire, size)?
+        }
+    }
+}
+
+test "short and wide copy grids distinguish the last valid distance from one past it" {
+    let prefix = std.rand.stream_bytes(912, 2_048)
+    for start in [16u64, 32] {
+        for n in 4..12 { zero_offset(start + n + 90, prefix[..start], 1, n, prefix[..90])? }
+        for n in [1u64, 4, 16, 64] {
+            zero_offset(start + n + 90, prefix[..start], 2, n, prefix[..90])?
+        }
+    }
+    for dist in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                 16, 17, 31, 32, 33, 255, 256, 511, 1_024, 2_047, 2_048] {
+        if dist < 2_048 {
+            for n in 4..12 { copy_grid(1, n, dist, prefix)? }
+        }
+        for n in [1u64, 4, 16, 17, 32, 33, 48, 49, 64] {
+            copy_grid(2, n, dist, prefix)?
+        }
+    }
+}
+
+test "extended literals and four-byte offsets retain their full width" {
+    let prefix = std.rand.stream_bytes(432, 65_536)
+    for width in 1..5 {
+        let wire = preamble(1)
+        wire.push(((59 + width) * 4).to_u8())
+        for _ in 0..width {
+            assert (try decompress(wire, 1)) is .Err(.Truncated)
+            compare_raw(wire, 1)?
+            wire.push(0)
+        }
+        wire.push('x')
+        raw_bytes(wire, 1, b"x")?
+        wire[0] = 95
+        copy_token(mut wire, 2, 4, 1)
+        literal(mut wire, prefix[..90])
+        raw_bytes(wire, 95, ref_decompress_raw(wire, 95)?)?
+    }
+    let huge = b"\x01\xfc\xff\xff\xff\xff\0x"
+    assert (try decompress(huge, 1)) is .Err(.Truncated)
+    compare_raw(huge, 1)?
+    for dist in [65_535u64, 65_536, 65_537, 0, 0xffff_ffff] {
+        let wire = preamble(65_642)
+        literal(mut wire, prefix)
+        copy_token(mut wire, 4, 16, dist)
+        literal(mut wire, prefix[..90])
+        compare_raw(wire, 65_642)?
+    }
+    let wide = preamble(65_642)
+    literal(mut wide, prefix)
+    copy_token(mut wide, 2, 16, 65_535)
+    literal(mut wide, prefix[..90])
+    raw_bytes(wide, 65_642, ref_decompress_raw(wide, 65_642)?)?
+}
+
+priv fn golden_raw(wire: [u8], cap: u64, want: [u8]) needs { std.test.Asserts } fails { Error } {
+    assert std.bytes.eq(ref_decompress_raw(wire, cap)?, want)
+    raw_bytes(wire, cap, want)?
+}
+
+priv const PERIOD_FOUR: [u8; 9] = b"\x20\x0cabcd\x6e\x04\0"
+priv const LONG_BLOCK: [u8; 82] =
+    b"T<abcdefghijklmnop\x1e\x10\0\xec012345678901234567890123456789012345678901234567890123456789"
+priv const LONG_TEXT: [u8; 84] =
+    b"abcdefghijklmnopabcdefgh012345678901234567890123456789012345678901234567890123456789"
+
+test "fixed raw vectors cover empty, literal, repeat, overlap and mixed copy forms" {
+    golden_raw(b"\0", 0, b"")?
+    golden_raw(b"\x04\x0csnap", 64, b"snap")?
+    golden_raw(b"\x05\0a\x01\x01", 64, b"aaaaa")?
+    golden_raw(b"\x28\0z\x9a\x01\0", 64, std.text.repeat("z", 40))?
+    golden_raw(PERIOD_FOUR, 32, std.text.repeat("abcd", 8))?
+    golden_raw(LONG_BLOCK, 84, LONG_TEXT)?
+    let all = b"\x12\x0cabcd\x01\x04\x16\x02\0\x0f\x0e\0\0\0"
+    golden_raw(all, 128, b"abcdabcdcdcdcdabcd")?
+    let sixteen = b"\x10\x0cabcd\x01\x04\x0e\x02\0\x0f\x0c\0\0\0"
+    golden_raw(sixteen, 16, b"abcdabcdcdcdabcd")?
+    let prefix = std.rand.stream_bytes(287, 70_000)
+    let wire = preamble(70_016)
+    literal(mut wire, prefix)
+    copy_token(mut wire, 4, 16, 70_000)
+    let result = prefix.clone()
+    result.push_bytes(prefix[..16])
+    golden_raw(wire, 70_016, result)?
+}
+
+test "literal headers cross all widths and a copy run ends at 64 KiB" {
+    let bytes = std.rand.stream_bytes(7281, 65_537)
+    for n in [0u64, 1, 60, 61, 256, 257, 65_536, 65_537] {
+        golden_raw(literal_block(bytes[..n]), n, bytes[..n])?
+    }
+    let wire = preamble(65_636)
+    literal(mut wire, b"A")
+    for _ in 0..1_023 { copy_token(mut wire, 2, 64, 1) }
+    copy_token(mut wire, 2, 63, 1)
+    literal(mut wire, std.text.repeat("B", 100))
+    let dst = Vec.filled<u8>(65_652, GUARD)
+    assert decompress_slice(wire, mut dst)? == 65_636
+    assert std.bytes.eq(dst[..65_536], std.text.repeat("A", 65_536))
+    assert std.bytes.eq(dst[65_536..65_636], std.text.repeat("B", 100))
+    guarded(dst[65_636..])
+}
+
+priv fn structured(pool: [u8], mut r: std.rand.Rng) -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let size: u64 = 0
+    for _ in 0..(1 + r.below(18)) {
+        let width = r.below(4)
+        if width == 0 || size == 0 {
+            let span: u64 = if r.below(4) == 0 { 260 } else { 68 }
+            let n = 1 + r.below(span)
+            let at = r.below(pool.len() - n + 1)
+            literal(mut body, pool[at..at + n])
+            size += n
+        } else {
+            let n: u64 = if width == 1 { 4 + r.below(8) } else { 1 + r.below(64) }
+            let bound = if width == 1 {
+                std.num.min(size, 2_047)
+            } else if width == 2 && r.below(2) == 0 {
+                std.num.min(size, 16)
+            } else { size }
+            copy_token(mut body, width, n, 1 + r.below(bound))
+            size += n
+        }
+    }
+    let wire = preamble(size)
+    wire.push_bytes(body)
+    wire
+}
+
+test "scalar and optimized decoders agree on mutations and random bytes" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pool = std.rand.stream_bytes(r.next(), 1_200)
+    for _ in 0..60 {
+        let wire = structured(pool, mut r)
+        let plain = ref_decompress_raw(wire, 8_192)?
+        raw_bytes(wire, 8_192, plain)?
+        let changed = wire.clone()
+        flip_bit(mut changed, mut r)
+        compare_raw(changed, 8_192)?
+        compare_raw(wire[..r.below(wire.len())], 8_192)?
+        wire.push(r.below(256).to_u8())
+        compare_raw(wire, 8_192)?
+        let offset = r.below(1_020)
+        compare_raw(pool[offset..offset + r.below(181)], 512)?
+    }
+}

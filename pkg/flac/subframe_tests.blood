@@ -1,0 +1,221 @@
+namespace flac
+
+priv fn subframe_values(data: [u8], depth: u64, expected: [i64], end: u64)
+    needs { std.test.Asserts } fails { Error }
+{
+    let b = Bits {}
+    let out = Vec.filled(expected.len(), 456i64)
+    read_subframe(mut b, data, depth, mut out)?
+    assert b.pos == end
+    assert std.slice.eq(out, expected)
+}
+
+priv fn bad_subframe(data: [u8], depth: u64, n: u64, error: Error) needs { std.test.Asserts } {
+    let b = Bits {}
+    let out = Vec.filled(n, 0i64)
+    assert (try read_subframe(mut b, data, depth, mut out)) is .Err(e) && e == error
+}
+
+test "constant and verbatim fields preserve signed values through 32 wasted bits" {
+    subframe_values([1, 0x7d], 8, [-12, -12], 16)?
+    subframe_values([2, 1, 255], 8, [1, -1], 24)?
+    subframe_values([0, 128, 0, 0, 0, 0], 33, [-4294967296, -4294967296], 41)?
+    subframe_values([1, 0, 0, 0, 1, 128], 33, [-4294967296], 41)?
+    bad_subframe([1, 0, 0, 0, 0, 192], 33, 1, .Malformed)
+    bad_subframe([0, 0], 34, 1, .Unsupported)
+}
+
+test "fixed differences and signed LPC taps reconstruct literal subframes" {
+    // Order four, then two unary stops encoding zero prediction errors.
+    subframe_values([24, 1, 2, 3, 4, 0, 0x30], 8, [1, 2, 3, 4, 5, 6], 52)?
+    // Newest-first taps [2, -1], shift 1 and residuals [2, -1, 0].
+    let lpc = [0x42u8, 10, 8, 0x20, 0xae, 1, 0x25, 0x80]
+    subframe_values(lpc, 8, [10, 8, 5, 0, -3], 59)?
+}
+
+test "Rice2 can mix escaped signed values and unary codes or escape at width zero" {
+    let mixed = [16u8, 0x47, 0xe4, 0xf2, 0x0e, 10, 0x70, 128]
+    subframe_values(mixed, 8, [-1, 2, 0, -2, 1, -2, 0, 3], 58)?
+    subframe_values([16, 0x43, 0xe0], 8, [0; 4], 24)?
+}
+
+test "subframe headers, residual counts and signed ranges reject malformed fields" {
+    bad_subframe([128, 0], 8, 1, .Malformed)
+    for kind in 2..8 { bad_subframe([(kind * 2).to_u8()], 8, 3, .Malformed) }
+    for kind in 13..32 { bad_subframe([(kind * 2).to_u8()], 8, 3, .Malformed) }
+    bad_subframe([1, 128], 1, 1, .Malformed)
+    bad_subframe([0], 0, 1, .Malformed)
+    bad_subframe([0], 8, 1, .Truncated)
+    bad_subframe([64, 0, 31, 128], 8, 2, .Malformed)
+    bad_subframe([64, 0, 240], 8, 2, .Malformed)
+    bad_subframe([16, 128], 8, 2, .Malformed)
+    bad_subframe([16, 4], 8, 3, .Malformed)
+    bad_subframe([18, 0, 4], 8, 2, .Malformed)
+    bad_subframe([16, 3, 0xd2, 0xc8], 8, 1, .Malformed)
+    bad_subframe([16, 0, 1], 8, 2, .Truncated)
+}
+
+test "order twelve restores 24-bit samples after maximal Rice2 cancellation" {
+    // Oldest tap 8192, k=30, residuals -(2^31-1) and 2^31-1.
+    let raw = std.text.from_hex(std.text.join([
+        "56040001fbffff000000000000000000000000000000000000000000000000000000000000e0",
+        "00000000000000000000000000000000000000000100021e1fffffff47ffffffe0",
+    ], ""))?
+    let expected: [i64; 14] = [0; 14]
+    expected[0] = 262145
+    expected[1] = -262145
+    expected[12] = 8193
+    expected[13] = -8193
+    subframe_values(raw, 24, expected, 564)?
+}
+
+/// Stop before storing the first out-of-range value. Comparing the entire buffer
+/// also checks that an unrolled loop never writes a later lane on failure.
+priv fn scalar_restore(mut samples: [i64], taps: [i64], shift: i64, limit: i64) -> bool {
+    for i in taps.len()..samples.len() {
+        let sum = 0i64
+        for j in 0..taps.len() {
+            sum += taps[j] * samples[i - taps.len() + j]
+        }
+        let value = (sum >> shift) + samples[i]
+        if value < -limit || value >= limit { return false }
+        samples[i] = value
+    }
+    true
+}
+
+priv fn check_restore(input: [i64], taps: [i64], shift: i64, limit: i64) -> bool
+    needs { std.test.Asserts }
+{
+    let expected = input.to_vec()
+    let actual = input.to_vec()
+    let valid = scalar_restore(mut expected, taps, shift, limit)
+    let result = try restore_lpc(mut actual, taps, shift, limit)
+    if valid {
+        assert result is .Ok(_)
+    } else {
+        assert result is .Err(.Malformed)
+    }
+    assert actual == expected
+    if taps.len() <= 12 {
+        let fixed = input.to_vec()
+        assert restore_lpc_fixed(taps.len(), mut fixed, taps, shift, limit) == valid
+        assert fixed == expected
+    }
+    valid
+}
+
+test "specialized and general LPC restore mixed-sign recurrences and bare warm-ups" {
+    for order in [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 32] {
+        let extra = if order <= 12 { 20u64 } else { 12u64 }
+        let samples: [i64; 44] = [0; 44]
+        let taps: [i64; 32] = [0; 32]
+        for i in 0..(order + extra) {
+            samples[i] = (i * 17 % 31).to_i64() - 15
+        }
+        for shift in [0i64, 5, 11] {
+            let scale = if shift == 11 { 32i64 } else { 1i64 }
+            for j in 0..order {
+                let sign = if (j + order) % 2 == 0 { 1i64 } else { -1i64 }
+                let mag = 1 + ((j + order + shift.to_u64()) % 3).to_i64()
+                taps[j] = if shift == 0 { sign } else { sign * mag * scale }
+            }
+            let input = samples[..order + extra]
+            assert check_restore(input, taps[..order], shift, 1073741824)
+            if order > 12 || shift != 5 { continue }
+            assert check_restore(samples[..order], taps[..order], shift, 32768)
+        }
+    }
+}
+
+test "every restored lane uses a half-open signed range" {
+    for order in 1..14 {
+        let taps: [i64; 13] = [0; 13]
+        taps[order - 1] = 1
+        for offset in 0..(order + 5) {
+            for value in [-32769i64, -32768, 32767, 32768] {
+                let samples: [i64; 31] = [0; 31]
+                samples[order + offset - 1] = 1
+                samples[order + offset] = value - 1
+                let input = samples[..2 * order + 5]
+                let valid = check_restore(input, taps[..order], 0, 32768)
+                assert valid == (value == -32768 || value == 32767)
+            }
+        }
+    }
+}
+
+test "33-bit side restoration permits the negative endpoint but never positive 2^32" {
+    let limit = 4294967296i64
+    assert check_restore([-limit + 1, -1], [1], 0, limit)
+    assert !check_restore([limit - 1, 1], [1], 0, limit)
+    assert !check_restore([-limit, -1], [1], 0, limit)
+    for order in [8u64, 12] {
+        let taps: [i64; 12] = [0; 12]
+        taps[order - 1] = -1
+        let n = 2 * order + 4
+        let values: [i64; 28] = [-1; 28]
+        values[order - 1] = limit - 1
+        // Alternate -limit and limit - 1 across the unrolled loop and tail.
+        assert check_restore(values[..n], taps[..order], 0, limit)
+        for start in [order, 2 * order] {
+            values[start + 1] = 0
+            assert !check_restore(values[..n], taps[..order], 0, limit)
+            values[start + 1] = -1
+            values[start] = -2
+            assert !check_restore(values[..n], taps[..order], 0, limit)
+            values[start] = -1
+        }
+    }
+    let all: [i64; 33] = [-4294967296; 33]
+    all[32] = 0
+    assert !check_restore(all, [-16384; 32], 0, limit)
+}
+
+test "biased SIMD dot products and LPC rotations agree with signed integer sums" {
+    assert F64_INT_BIAS == 6755399441055744.0
+    let bias = pair_x2(0.0, F64_INT_BIAS)
+    let x = -4294967296.0
+    for sign in [-1i64, 1] {
+        let t = 16384.0 * sign.to_f64()
+        let p = pair_x2(t, t)
+        let dot = dot5_x2(p, p, p, p, p, bias, x, x, x, x, x, x, x, x, x, x)
+        assert dot == -703687441776640 * sign
+    }
+    let ones = pair_x2(1.0, 1.0)
+    assert dot2_x2(pair_x2(1.0, -1.0), ones, bias, 9.0, 4.0, 2.0, 3.0) == 10
+    for value in [-1i64, 0, 1] {
+        assert dot2_x2(ones, ones, bias, x, -x, value.to_f64(), 0.0) == value
+    }
+
+    let limit = 4294967296i64
+    for order in 4..13 {
+        for mode in 0..3 {
+            let taps: [i64; 12] = [0; 12]
+            for j in 0..order {
+                taps[j] = if mode == 0 { -16384 }
+                    else if mode == 1 || j % 2 == 1 { 16383 } else { -16384 }
+            }
+            for extra in [0u64, 1, order - 1, order, order + 1, 2 * order + 3] {
+                let samples: [i64; 39] = [0; 39]
+                for i in 0..(order + extra) {
+                    samples[i] = if i < order {
+                        if i % 2 == 0 { -limit } else { limit - 1 }
+                    } else if i % 2 == 0 { 1073741823 } else { -1073741823 }
+                }
+                for shift in [0i64, 15, 31, 63] {
+                    let input = samples[..order + extra]
+                    let valid = check_restore(input, taps[..order], shift, limit)
+                    if shift >= 31 || extra == 0 { assert valid }
+                    if mode != 2 || shift != 0 || extra == 0 { continue }
+                    assert !valid
+                }
+                if mode != 2 {
+                    for i in 0..order { samples[i] = -limit }
+                    for i in order..(order + extra) { samples[i] = 0 }
+                    assert check_restore(samples[..order + extra], taps[..order], 31, limit)
+                }
+            }
+        }
+    }
+}

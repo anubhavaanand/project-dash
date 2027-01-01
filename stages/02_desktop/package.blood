@@ -1,0 +1,12 @@
+Package {
+    name: "desktop_app"
+    entry: "desktop_app.main"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "app", source: .Path { path: "../01_model" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "sql", caps: [.Clock] }
+        Dep { name: "sql.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

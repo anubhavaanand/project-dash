@@ -1,0 +1,76 @@
+/// Tests for the paper data layer, run against an in-memory SQLite database.
+namespace app
+
+priv fn sample(title: str) -> Paper {
+    Paper {
+        id: 0i64
+        title: title.clone()
+        authors: "A. Researcher"
+        journal: Option.Some { value: "Journal of Tests" }
+        year: Option.Some { value: 2026i64 }
+        status: STATUS_TO_READ
+        deadline: Option.Some { value: "2026-12-31" }
+        notes: Option.Some { value: "first pass" }
+        tags: Option.Some { value: "ml, systems" }
+        url: Option.Some { value: "https://example.test/paper" }
+        createdAt: Option<str>.None
+        updatedAt: Option<str>.None
+    }
+}
+
+test "add, read, update, delete round-trips a paper" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        initialize()?
+        let saved = add(sample("Attention Is All You Need"))?
+        assert saved.id > 0i64
+        assert saved.title == "Attention Is All You Need"
+        assert saved.status == STATUS_TO_READ
+
+        let found = by_id(saved.id)? ?? sample("x")
+        assert found.title == saved.title
+
+        let changed = update(Paper { id: saved.id, title: "Attention, revised", authors: saved.authors, journal: saved.journal, year: saved.year, status: STATUS_READING, deadline: saved.deadline, notes: saved.notes, tags: saved.tags, url: saved.url })?
+        assert changed is .Some(_)
+        let after = by_id(saved.id)? ?? sample("x")
+        assert after.title == "Attention, revised"
+        assert after.status == STATUS_READING
+
+        remove(saved.id)?
+        assert by_id(saved.id)? is .None
+    }
+}
+
+test "search matches title, authors and tags" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        initialize()?
+        let _ = add(sample("Graph Neural Nets"))?
+        let _ = add(sample("Neural ODEs"))?
+        assert search("neural")?.len() == 2u64
+        assert search("Graph")?.len() == 1u64
+        assert search("systems")?.len() == 2u64
+        assert search("nothing-matches")?.len() == 0u64
+    }
+}
+
+test "status filter and combined find" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        initialize()?
+        let one = add(sample("Paper One"))?
+        let _ = add(sample("Paper Two"))?
+        let _ = update(Paper { id: one.id, title: one.title, authors: one.authors, journal: one.journal, year: one.year, status: STATUS_COMPLETED, deadline: one.deadline, notes: one.notes, tags: one.tags, url: one.url })?
+        assert by_status(STATUS_COMPLETED)?.len() == 1u64
+        assert by_status(STATUS_TO_READ)?.len() == 1u64
+        assert find(Option.Some { value: STATUS_COMPLETED }, Option<str>.None)?.len() == 1u64
+        assert find(Option<str>.None, Option.Some { value: "Two" })?.len() == 1u64
+        assert find(Option.Some { value: STATUS_COMPLETED }, Option.Some { value: "Two" })?.len() == 0u64
+        assert count(Option<str>.None)? == 2i64
+        assert count(Option.Some { value: STATUS_COMPLETED })? == 1i64
+    }
+}
+
+test "updating an unknown id reports None instead of failing" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        initialize()?
+        assert update(Paper { id: 9999i64, title: "ghost", authors: "", journal: Option<str>.None, year: Option<i64>.None, status: STATUS_TO_READ, deadline: Option<str>.None, notes: Option<str>.None, tags: Option<str>.None, url: Option<str>.None })? is .None
+    }
+}

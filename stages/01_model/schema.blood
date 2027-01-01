@@ -1,0 +1,53 @@
+/// Research paper schema and row type. Mirrors `src/types/index.ts` in the
+/// original Electron app (id, title, authors, journal, year, status, deadline,
+/// notes, tags, url, createdAt, updatedAt).
+namespace app
+
+/// The four statuses from `PaperStatus`, stored as their literal labels so a
+/// database written by the Electron app still reads here.
+pub const STATUS_TO_READ: str = "To Read"
+pub const STATUS_READING: str = "Reading"
+pub const STATUS_COMPLETED: str = "Completed"
+pub const STATUS_ON_HOLD: str = "On Hold"
+
+pub const ALL_STATUSES: [str; 4] = [
+    STATUS_TO_READ, STATUS_READING, STATUS_COMPLETED, STATUS_ON_HOLD,
+]
+
+/// One research paper. Nullable columns are `Option<str>`; `year` is nullable
+/// too, but the original form supplies a number, so a missing year is stored 0.
+@derive(sql.Row)
+pub struct Paper {
+    pub id: i64
+    pub title: str
+    pub authors: str
+    pub journal: Option<str>
+    pub year: Option<i64>
+    pub status: str
+    pub deadline: Option<str>
+    pub notes: Option<str>
+    pub tags: Option<str>
+    pub url: Option<str>
+    pub createdAt: Option<str> = Option<str>.None
+    pub updatedAt: Option<str> = Option<str>.None
+}
+
+/// `SELECT` list for `Paper`, in the field order `sql.Row` decodes by.
+pub const PAPER_COLUMNS: str = "id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt"
+
+/// `CREATE TABLE IF NOT EXISTS`, byte-identical to the Electron schema so the
+/// two apps can share one database file.
+pub const CREATE_SCHEMA: str = "CREATE TABLE IF NOT EXISTS papers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      authors TEXT NOT NULL,
+      journal TEXT,
+      year INTEGER,
+      status TEXT NOT NULL,
+      deadline TEXT,
+      notes TEXT,
+      tags TEXT,
+      url TEXT,
+      createdAt TEXT DEFAULT CURRENT_TIMESTAMP,
+      updatedAt TEXT DEFAULT CURRENT_TIMESTAMP
+    )"

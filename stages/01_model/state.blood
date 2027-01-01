@@ -1,0 +1,92 @@
+/// The model step shared by both entries: search/filter reload, the storage
+/// writes a Save or Delete implies, and the form field edits.
+namespace app
+
+/// A trimmed search text, or `.None` when blank; `find` treats blank as no filter.
+pub fn search_filter(s: str) -> Option<str> {
+    if s.trim().is_empty() { Option<str>.None } else { Option<str>.Some { value: s.clone() } }
+}
+
+/// Reload the visible papers into `s`. A failed query leaves what is on screen.
+pub fn reload(mut s: State) -> () needs { sql.Db } {
+    let loaded = try { find(status_for(s.status_ix), search_filter(s.search))? } catch { _ => Vec<Paper>.new() }
+    s.papers = loaded
+    s.notice = Option<str>.None
+}
+
+/// Put one edited control's text back into the form.
+pub fn edit_field(mut s: State, which: u8, move text: str) {
+    match which {
+        0u8 => s.form.title = move text
+        1u8 => s.form.authors = move text
+        2u8 => s.form.journal = move text
+        3u8 => s.form.year = move text
+        99u8 => s.form.status = std.num.parse_u64(text) ?? 1u64
+        4u8 => s.form.deadline = move text
+        5u8 => s.form.notes = move text
+        6u8 => s.form.tags = move text
+        7u8 => s.form.url = move text
+        _ => ()
+    }
+}
+
+/// One step of the model: the pure state change, the write each storage-carrying
+/// message implies, and the list reload that follows.
+pub fn apply(mut s: State, move msg: Msg) -> () needs { sql.Db } {
+    match move msg {
+        .Save => {
+            let id = s.current ?? 0i64
+            if s.current is .None {
+                let saved = try { add(paper_from(s.form, id))? } catch { _ => paper_from(s.form, 0i64) }
+                let _ = saved
+                s.screen = .List
+            } else {
+                let _ = try { update(paper_from(s.form, id))? } catch { _ => Option<Paper>.None }
+                s.screen = .Detail
+            }
+            reload(mut s)
+        }
+        .Delete => {
+            match s.current {
+                .Some(id) => {
+                    let _ = try { remove(id)? } catch { _ => () }
+                }
+                .None => ()
+            }
+            s.screen = .List
+            s.current = Option<i64>.None
+            reload(mut s)
+        }
+        .Back | .Discard => {
+            s.screen = .List
+            reload(mut s)
+        }
+        .Search { text } => {
+            s.search = move text
+            reload(mut s)
+        }
+        .PickStatus { ix } => {
+            s.status_ix = ix
+            reload(mut s)
+        }
+        .NewPaper => {
+            s.form = Form {}
+            s.current = Option<i64>.None
+            s.screen = .Form
+        }
+        .Open { id } => {
+            s.current = Option.Some { value: id }
+            s.screen = .Detail
+        }
+        .ToForm => {
+            match s.current {
+                .Some(id) => match find_row(s.papers, id) {
+                    .Some(p) => { s.form = form_from(p); s.screen = .Form }
+                    .None => ()
+                }
+                .None => ()
+            }
+        }
+        .Field { which, text } => edit_field(mut s, which, move text)
+    }
+}

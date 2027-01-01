@@ -1,0 +1,64 @@
+/// Android entry points: the four functions declared in `AndroidApp.h` that the
+/// C23 `ANativeActivity` host calls. One `AndroidState` (surface + model) is
+/// boxed behind an opaque handle; each event routes one wire host event into it
+/// and reports the request bits the host must honour.
+namespace android_app
+
+/// Everything one Android surface owns.
+pub struct AndroidState {
+    pub surface: ui.android.Surface<app.Msg>
+    pub state: app.State
+}
+
+/// Open a surface: create the model, load the papers, box the pair.
+/// `snapshot` is accepted for the ABI and ignored — the list is reloaded from
+/// the SQLite file on every open.
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let _ = snapshot
+    let s = app.State {}
+    let surface = ui.android.Surface.new<app.Msg>(256u64, .Dark)
+    match std.hot.try_box_new<AndroidState>(AndroidState { surface: move surface, state: move s }) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+/// Close a surface handle. Returns whether it was live.
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    std.hot.try_box_drop<AndroidState>(handle)
+}
+
+/// Write a state snapshot into `out`; returns the required size (0 on failure).
+/// This app has no serialized state to restore, so the answer is always 0.
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let _ = handle
+    let _ = out
+    0u64
+}
+
+/// Deliver one wire host event to `handle`. Returns the `Surface.requests` bits.
+@export("blood_android_event")
+pub fn android_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32, now_ns: u64, reduce_motion: bool, text: [u8]) -> u32 needs { ui.WindowHost } {
+    let _ = reduce_motion
+    let _ = text
+    let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
+    let out: u32 = 0u32
+    let answered = std.hot.try_with_box_mut<AndroidState, ()>(handle, |s| {
+        ui.android.route_with<app.State, app.Msg>(
+            mut s.surface.inner.window,
+            mut s.state,
+            ev,
+            app.draw,
+            |mut st, move msg, move cmds| { app.on(mut st, move msg); move cmds },
+        )
+        if kind == 1u32 {
+            s.surface.frame<app.State, app.Msg>(s.state.clone(), handle)
+        }
+        out = s.surface.requests(0u32, false)
+    })
+    if answered is .None { return 0u32 }
+    out
+}

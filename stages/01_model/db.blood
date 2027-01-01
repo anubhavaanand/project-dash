@@ -1,0 +1,87 @@
+/// Data layer for the paper dashboard. Ports `src/main/database.ts` function for
+/// function onto `sql` + `sql.sqlite` (bsqlite), so the same SQL runs on desktop
+/// and Android.
+namespace app
+
+/// Create the `papers` table when it is missing. Idempotent.
+pub fn initialize() -> () needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(CREATE_SCHEMA)?
+}
+
+/// Every paper, most recently updated first — `getAllPapers`.
+pub fn all() -> Vec<Paper> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt FROM papers ORDER BY updatedAt DESC".query_as<Paper>()?
+}
+
+/// One paper by id — `getPaperById`; `.None` when the id is unknown.
+pub fn by_id(id: i64) -> Option<Paper> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt FROM papers WHERE id = ${id}".query_opt<Paper>()?
+}
+
+/// Insert a paper and return the stored row — `addPaper`. `id` is ignored and
+/// assigned by SQLite.
+pub fn add(p: Paper) -> Paper needs { sql.Db } fails { sql.Error } {
+    sql"INSERT INTO papers (title, authors, journal, year, status, deadline, notes, tags, url)
+       VALUES (${p.title}, ${p.authors}, ${p.journal}, ${p.year}, ${p.status}, ${p.deadline}, ${p.notes}, ${p.tags}, ${p.url})
+       RETURNING id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt".returning_one<Paper>()?
+}
+
+/// Replace every field of the paper at `id` — `updatePaper` for the whole-row
+/// form. Returns the updated row, or `.None` when the id is unknown.
+///
+/// The Electron version built the SET list from object keys and produced
+/// `SET  WHERE id=` on an empty patch; a full row cannot do that.
+pub fn update(p: Paper) -> Option<Paper> needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE papers
+       SET title = ${p.title}, authors = ${p.authors}, journal = ${p.journal}, year = ${p.year},
+           status = ${p.status}, deadline = ${p.deadline}, notes = ${p.notes}, tags = ${p.tags},
+           url = ${p.url}, updatedAt = CURRENT_TIMESTAMP
+       WHERE id = ${p.id}
+       RETURNING id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt".returning_opt<Paper>()?
+}
+
+/// Move a paper to a new status — `filterPapersByStatus`'s write side, used by
+/// the list's status control. Returns the updated row, or `.None`.
+pub fn set_status(id: i64, status: str) -> Option<Paper> needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE papers SET status = ${status}, updatedAt = CURRENT_TIMESTAMP
+       WHERE id = ${id}
+       RETURNING id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt".returning_opt<Paper>()?
+}
+
+/// Delete a paper — `deletePaper`.
+pub fn remove(id: i64) -> () needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM papers WHERE id = ${id}".exec()?
+}
+
+/// Free-text search over title, authors and tags — `searchPapers`.
+/// `%` and `_` are wildcards, as in the original LIKE query.
+pub fn search(query: str) -> Vec<Paper> needs { sql.Db } fails { sql.Error } {
+    let pattern = "%${query}%"
+    sql"SELECT id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt FROM papers
+       WHERE title LIKE ${pattern} OR authors LIKE ${pattern} OR tags LIKE ${pattern}
+       ORDER BY updatedAt DESC".query_as<Paper>()?
+}
+
+/// Papers with exactly this status — `filterPapersByStatus`.
+pub fn by_status(status: str) -> Vec<Paper> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt FROM papers
+       WHERE status = ${status} ORDER BY updatedAt DESC".query_as<Paper>()?
+}
+
+/// Search then filter — the Dashboard's combined control. One query so the
+/// filter field and the status field compose instead of one overriding the other.
+pub fn find(status: Option<str>, query: Option<str>) -> Vec<Paper> needs { sql.Db } fails { sql.Error } {
+    let text = query ?? ""
+    let pattern = "%${text}%"
+    let wanted = status ?? ""
+    sql"SELECT id, title, authors, journal, year, status, deadline, notes, tags, url, createdAt, updatedAt FROM papers
+       WHERE (${wanted} = '' OR status = ${wanted})
+         AND (${text} = '' OR title LIKE ${pattern} OR authors LIKE ${pattern} OR tags LIKE ${pattern})
+       ORDER BY updatedAt DESC".query_as<Paper>()?
+}
+
+/// Count of papers, optionally restricted to one status — the list header's number.
+pub fn count(status: Option<str>) -> i64 needs { sql.Db } fails { sql.Error } {
+    let wanted = status ?? ""
+    sql"SELECT count(*) FROM papers WHERE (${wanted} = '' OR status = ${wanted})".scalar<i64>()?
+}

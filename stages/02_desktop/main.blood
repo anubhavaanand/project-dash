@@ -1,0 +1,31 @@
+/// Desktop entry: opens the SQLite file, runs the window loop, and keeps the
+/// list in step with the database after every action.
+namespace desktop_app
+
+/// Where the desktop app keeps its database. A plain Blood binary has no
+/// user-data directory, so the database sits beside the working directory.
+pub const DB_PATH: str = "research-papers.db"
+
+/// Desktop entry: a 420×760 window, the phone-ish shape the Android build uses.
+pub fn main() -> u8 {
+    let out: Result<u8, u8> = try {
+        provide { sql.sqlite.Open(DB_PATH, .{}), std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, ui.WindowHost } {
+            let ok = try { app.initialize()?; true } catch { _ => false }
+            let code: u8 = if !ok {
+                1u8
+            } else {
+                let s = app.State {}
+                app.reload(mut s)
+                ui.run("Research Papers", 420.0, 760.0, move s, app.draw, |mut s, move msg, move cmds| {
+                    app.apply(mut s, move msg)
+                    move cmds
+                })
+            }
+            Result<u8, u8>.Ok { value: code }
+        }
+    } catch { _ => Result<u8, u8>.Err { error: 1u8 } }
+    match out {
+        .Ok(code) => code
+        .Err(_) => 1u8
+    }
+}

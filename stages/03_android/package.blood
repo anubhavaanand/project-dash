@@ -1,0 +1,30 @@
+Package {
+    name: "android_app"
+    entry: "android_app.android_open"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "app", source: .Path { path: "../01_model" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.tokens" }
+        Dep { name: "ui.android", allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "blood_android_open", "blood_android_close",
+            "blood_android_event", "blood_android_snapshot",
+        ]
+        common: Link {
+            c_sources: [
+                "android/host/native_activity.c",
+                "android/host/vulkan_android.c",
+                "android/host/vulkan_text_android.c",
+                "android/host/text_android.c",
+                "android/host/text_atlas_android.c",
+                "android/host/bootstrap_android.c",
+            ]
+            include_dirs: ["android"]
+            c_flags: ["-std=c23"]
+            libs: ["android", "log", "m", "dl"]
+        }
+    } }
+}

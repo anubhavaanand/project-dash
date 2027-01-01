@@ -1,0 +1,3 @@
+Workspace {
+    members: ["stages/01_model", "stages/02_desktop", "stages/03_android", "pkg/**"]
+}

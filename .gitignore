@@ -30,3 +30,7 @@ Thumbs.db
 # Database
 *.db
 *.sqlite
+
+# Blood compiler + build outputs (regenerate with the toolchain)
+_shared/toolchain/
+_shared/build/
